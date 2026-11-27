@@ -200,3 +200,175 @@ sources:
     section: AI前沿
     weight: 7
     enabled: false
+
+# 试采来源与常规发信来源分开配置。
+trial:
+  fetch:
+    timeout: 8
+    retries: 0
+  sources_extra:
+    # 国内：经济数据、政策与产业
+    - name: 中国政府网·最新政策
+      type: gov_policy_json
+      url: https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json
+      section: 国内
+      topic: 公共政策
+      role: primary
+      publisher: 中国政府网
+      weight: 8
+    - name: 国家统计局·最新发布
+      type: rss
+      url: https://www.stats.gov.cn/sj/zxfb/rss.xml
+      max_bytes: 6291456
+      read_deadline: 45
+      section: 国内
+      topic: 宏观经济
+      role: primary
+      publisher: 国家统计局
+      weight: 8
+    - name: 中新网·财经
+      type: rss
+      url: https://www.chinanews.com.cn/rss/finance.xml
+      section: 国内
+      topic: 财经
+      role: reporting
+      publisher: 中国新闻网
+      weight: 6
+    - name: 经济观察网
+      type: rss
+      url: https://www.eeo.com.cn/rss.xml
+      section: 国内
+      topic: 财经
+      role: reporting
+      publisher: 经济观察报
+      weight: 6
+    - name: TechNode
+      type: rss
+      url: https://technode.com/feed/
+      section: 国内
+      topic: 科技产业
+      role: reporting
+      publisher: TechNode
+      weight: 5
+    - name: Pekingnology
+      type: rss
+      url: https://www.pekingnology.com/feed
+      section: 国内
+      topic: 政策与经济
+      role: analysis
+      publisher: Pekingnology
+      weight: 4
+    - name: 第一财经·新闻
+      type: yicai_news_html
+      url: https://www.yicai.com/news/
+      section: 国内
+      topic: 财经
+      role: reporting
+      publisher: 第一财经
+      weight: 6
+    - name: 中国人民银行·新闻
+      type: pbc_news_html
+      url: https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html
+      section: 国内
+      topic: 货币政策
+      role: primary
+      publisher: 中国人民银行
+      weight: 8
+    - name: 香港特区政府·新闻公报
+      type: rss
+      url: https://www.info.gov.hk/gia/rss/general_zh.xml
+      section: 国内
+      topic: 公共政策
+      role: primary
+      publisher: 香港特区政府新闻处
+      weight: 4
+    - name: 香港政府统计处·新闻稿
+      type: rss
+      url: https://www.censtatd.gov.hk/data/tc/press_release/rss.xml
+      section: 国内
+      topic: 宏观经济
+      role: primary
+      publisher: 香港政府统计处
+      weight: 6
+
+    # 国际：宏观、能源、气候与科学
+    - name: 美联储·货币政策
+      type: rss
+      url: https://www.federalreserve.gov/feeds/press_monetary.xml
+      section: 国际
+      topic: 货币政策
+      role: primary
+      publisher: 美国联邦储备委员会
+      weight: 7
+    - name: 欧洲央行·新闻稿
+      type: rss
+      url: https://www.ecb.europa.eu/rss/press.html
+      section: 国际
+      topic: 货币政策
+      role: primary
+      publisher: 欧洲中央银行
+      weight: 7
+    - name: 美国经济分析局·经济数据
+      type: rss
+      url: https://apps.bea.gov/rss/rss.xml
+      section: 国际
+      topic: 宏观经济
+      role: primary
+      publisher: 美国经济分析局
+      weight: 7
+    - name: 联合国新闻·中文
+      type: rss
+      url: https://news.un.org/feed/subscribe/zh/news/all/rss.xml
+      section: 国际
+      topic: 全球事务
+      role: reporting
+      publisher: 联合国新闻
+      weight: 5
+    - name: EIA·Today in Energy
+      type: rss
+      url: https://www.eia.gov/rss/todayinenergy.xml
+      section: 国际
+      topic: 能源数据
+      role: primary
+      publisher: 美国能源信息署
+      weight: 6
+    - name: pv magazine
+      type: rss
+      url: https://www.pv-magazine.com/feed/
+      section: 国际
+      topic: 新能源产业
+      role: reporting
+      publisher: pv magazine
+      weight: 5
+    - name: Carbon Brief
+      type: rss
+      url: https://www.carbonbrief.org/feed
+      section: 国际
+      topic: 气候与能源
+      role: analysis
+      publisher: Carbon Brief
+      weight: 5
+    - name: Dialogue Earth
+      type: rss
+      url: https://dialogue.earth/en/feed/
+      section: 国际
+      topic: 环境与发展
+      role: reporting
+      publisher: Dialogue Earth
+      weight: 5
+    - name: NASA·新闻
+      type: rss
+      url: https://www.nasa.gov/news-release/feed/
+      section: 国际
+      topic: 航天与科学
+      role: primary
+      publisher: NASA
+      weight: 5
+    - name: Science News
+      type: rss
+      url: https://www.sciencenews.org/feed
+      section: 国际
+      topic: 科学研究
+      role: reporting
+      publisher: Science News
+      weight: 5

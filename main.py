@@ -4,6 +4,7 @@
   python main.py --send       # 补抓 -> 策展 -> 等到 send_at(默认09:00)准点发送（cron 8:45 触发）
   python main.py --send-if-needed  # 仅当今天尚未发送时执行 --send（补偿 cron 用）
   python main.py --preview    # 策展并生成 preview/preview.html（不发送、不记录去重）
+  python main.py --preview-trial  # 独立扩源预览，不触碰正式池和发送状态
   python main.py --send-test  # 发送验证 SMTP，不记录去重、不清池、不触发后置动作
   python main.py --weekly     # 汇总近 7 天存档，生成一周综述邮件
   python main.py --status     # 查看运行状态（不抓取不发送）
@@ -54,6 +55,10 @@ def build_parser():
     group.add_argument("--send", action="store_true", help="策展并准点发送（默认行为）")
     group.add_argument("--send-if-needed", action="store_true",
                        help="仅当今天尚未发送时执行发送（补偿 cron 用）")
+    group.add_argument("--preview-trial", action="store_true", help="抓取扩容试验源，只写试验预览")
+    group.add_argument("--trial-replay", metavar="SNAPSHOT", help="离线回放扩源试验快照")
+    group.add_argument("--trial-history", action="store_true", help="只读汇总最近 7 天的扩源实抓记录")
+    parser.add_argument("--trial-with-llm", action="store_true", help="显式调用已配置的模型写试验深读")
     parser.add_argument("--preview", action="store_true", help="只生成 preview/preview.html")
     parser.add_argument("--send-test", action="store_true", help="发送验证，不记录去重、不清池")
     parser.add_argument("--weekly", action="store_true", help="汇总近 7 天存档，生成一周综述邮件")
@@ -64,7 +69,27 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.preview_trial or args.trial_replay or args.trial_history:
+        if args.preview or args.send_test or args.weekly or args.status or args.dry_run or args.no_llm:
+            parser.error("试验模式不能与正式流程或其选项组合")
+        if args.trial_history and args.trial_with_llm:
+            parser.error("--trial-history 不调用模型")
+        import trial
+
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+        try:
+            if args.trial_history:
+                trial.show_history()
+            else:
+                trial.run(config.load_config(), replay=args.trial_replay, with_llm=args.trial_with_llm)
+            return 0
+        except Exception:
+            log.exception("扩源试运行失败")
+            return 1
+    if args.trial_with_llm:
+        parser.error("--trial-with-llm 需要 --preview-trial 或 --trial-replay")
     setup_logging()
     # 只有正式发送路径的失败才值得告警
     alertable = args.send or args.send_if_needed

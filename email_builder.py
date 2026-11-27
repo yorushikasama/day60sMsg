@@ -185,6 +185,15 @@ def _item(idx, item, accent, last=False):
             f'<div style="font-size:13px;color:{BODY};line-height:1.8;margin-top:4px;">{_esc(summary)}</div>'
             if summary else ""
         )
+        + "".join(
+            f'<div style="font-size:13px;color:{BODY};line-height:1.8;margin-top:6px;">'
+            f'<strong>{_esc(label)}：</strong>{_esc(text)}</div>'
+            for label, text in item.get("details", ())
+        )
+        + (f'<div style="font-size:12px;margin-top:6px;">' + " · ".join(
+            f'<a href="{_esc(url)}" style="color:{accent};">{_esc(label)}</a>'
+            for label, url in item["source_links"]
+        ) + "</div>" if item.get("source_links") else "")
         + f'<div style="font-size:11px;color:{MUTED};margin-top:6px;">{meta}</div>'
     )
     return (
