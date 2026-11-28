@@ -291,7 +291,56 @@ trial:
       publisher: 香港政府统计处
       weight: 6
 
-    # 国际：宏观、能源、气候与科学
+    - name: 集微网
+      type: rss
+      url: https://www.laoyaoba.com/api/rss/hbb
+      section: 国内
+      topic: 半导体产业
+      role: reporting
+      publisher: 集微网
+      weight: 6
+
+    # 国际：区域新闻、宏观、产业、能源、气候与科学
+    - name: Rappler
+      type: rss
+      url: https://www.rappler.com/feed/
+      section: 国际
+      topic: 东南亚
+      role: reporting
+      publisher: Rappler
+      weight: 6
+    - name: France 24·英文
+      type: rss
+      url: https://www.france24.com/en/rss
+      section: 国际
+      topic: 全球事务
+      role: reporting
+      publisher: France 24
+      weight: 6
+    - name: The Loadstar
+      type: rss
+      url: https://theloadstar.com/feed/
+      section: 国际
+      topic: 航运与供应链
+      role: reporting
+      publisher: The Loadstar
+      weight: 6
+    - name: Semiconductor Engineering
+      type: rss
+      url: https://semiengineering.com/feed/
+      section: 国际
+      topic: 半导体产业
+      role: analysis
+      publisher: Semiconductor Engineering
+      weight: 5
+    - name: MIT News·Electronics
+      type: rss
+      url: https://news.mit.edu/rss/topic/electronics
+      section: 国际
+      topic: 电子工程科研
+      role: primary
+      publisher: MIT News
+      weight: 5
     - name: 美联储·货币政策
       type: rss
       url: https://www.federalreserve.gov/feeds/press_monetary.xml
