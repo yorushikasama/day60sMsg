@@ -20,12 +20,9 @@ SECTION = [{"name": "国际", "items": [{"id": "news-1", "title": "Daily news",
                                         "source": "News desk", "summary": "News summary"}]}]
 OPPORTUNITY = {
     "title": 'Permit checklist <pilot> & "notes"',
-    "why_now": "The city released its quarterly permit renewal calendar.",
-    "customer": "Independent shop owners",
-    "deliverable": "One-page checklist",
-    "test_72h": "Ask five shop owners to use it.",
-    "cost": "Two hours",
-    "stop_rule": "Stop if fewer than two request a copy.",
+    "news": "The city released its quarterly permit renewal calendar.",
+    "opportunity": "Independent shop owners might pay for a one-page checklist.",
+    "assessment": "The dates are public; willingness to pay is unknown.",
     "evidence_refs": [1],
     "evidence_quotes": ["published new deadlines & reminders"],
 }
@@ -121,8 +118,12 @@ class DailyOpportunityTest(unittest.TestCase):
         self.assertIn('href="https://example.org/article"', html_text)
         self.assertIn("https://example.org/article", plain_text)
         for contents in (html_text, plain_text):
-            self.assertLess(contents.index("Daily news"), contents.index("机会实验"))
-            self.assertLess(contents.index("机会实验"), contents.index("由 day60sMsg 自动生成"))
+            self.assertLess(contents.index("Daily news"), contents.index("消息："))
+            self.assertLess(contents.index("消息："), contents.index("机会："))
+            self.assertLess(contents.index("机会："), contents.index("初判："))
+            self.assertLess(contents.index("初判："), contents.index("由 day60sMsg 自动生成"))
+            for old_label in ("机会实验", "72 小时测试", "停止条件"):
+                self.assertNotIn(old_label, contents)
         self.assertEqual((archive_dir / "2026-11-28.html").read_text(encoding="utf-8"), html_text)
         archived = json.loads((archive_dir / "2026-11-28.json").read_text(encoding="utf-8"))
         self.assertEqual(archived, {"date": "2026-11-28", "sections": SECTION})
@@ -138,7 +139,7 @@ class DailyOpportunityTest(unittest.TestCase):
                 patch.object(pipeline.archive, "save_archive"), patch.object(pipeline.archive, "write_feed"), \
                 patch.object(pipeline.push, "push_digest"):
             pipeline.run_daily(self.cfg)
-        self.assertNotIn("机会实验", self.send.call_args.args[2])
+        self.assertNotIn("消息：", self.send.call_args.args[2])
         self.load.assert_called_once_with(self.cache, NOW, max_age_hours=36, same_day=True)
 
     def test_preview_reads_configured_cache_and_honors_item_limit_without_sending(self):

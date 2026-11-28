@@ -55,7 +55,7 @@ llm:
   max_total_seconds: 600 # 全部模型重试的总时限，超过则放弃并降级，确保 9 点前送达
   max_tokens: null       # 可选：限制输出长度（防止部分模型默认输出过小导致 JSON 截断）
 
-# 机会实验：日报只读已准备好的缓存，先审核再启用。
+# 机会：日报只读已准备好的缓存，先预览再启用。
 opportunities:
   enabled: false
   cache_path: data/opportunities.json  # 相对路径以项目目录为准

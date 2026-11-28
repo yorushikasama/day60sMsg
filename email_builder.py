@@ -49,11 +49,9 @@ SECTIONS = {
     "AI前沿": {"swatch": BASIL, "accent": BASIL_TEXT, "label": "AI 前沿"},
 }
 SECTION_DEFAULT = {"swatch": BASIL, "accent": BASIL_TEXT, "label": None}
-OPPORTUNITY_LABEL = "机会实验"
+OPPORTUNITY_LABEL = "机会"
 OPPORTUNITY_FIELDS = (
-    ("why_now", "为什么是现在"), ("customer", "目标客户"),
-    ("deliverable", "交付物"), ("test_72h", "72 小时测试"),
-    ("cost", "成本"), ("stop_rule", "停止条件"),
+    ("news", "消息"), ("opportunity", "机会"), ("assessment", "初判"),
 )
 
 

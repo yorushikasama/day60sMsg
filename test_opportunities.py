@@ -25,10 +25,10 @@ def snapshot(*items):
 
 
 def opportunity(**overrides):
-    return {"title": "Permit deadline checklist", "why_now": "Fact: the city published new deadlines.",
-            "customer": "Assumption: local shop owners need reminders.", "deliverable": "A one-page checklist",
-            "test_72h": "Ask five shop owners to try the checklist.", "cost": "Two hours and no cash outlay",
-            "stop_rule": "Stop if fewer than two owners ask to keep it.", "evidence_refs": [1],
+    return {"title": "Permit deadline checklist", "news": "The city published new deadlines.",
+            "opportunity": "Local shop owners might pay for a one-page renewal checklist.",
+            "assessment": "Dates are public, but the need for a separate checklist is uncertain.",
+            "evidence_refs": [1],
             "evidence_quotes": ["quarterly deadlines for small business permit renewals"], **overrides}
 
 
@@ -81,7 +81,9 @@ class GenerateTest(unittest.TestCase):
                     opportunity(evidence_quotes=["new grant offered"]),
                     opportunity(evidence_refs=[1, 2]), opportunity(evidence_quotes=["  "]),
                     opportunity(evidence_refs=[], evidence_quotes=[]), opportunity(title=" " * 3),
-                    opportunity(test_72h="x" * 1000), opportunity(extra="unexpected")]
+                    opportunity(assessment="x" * 1000), opportunity(test_72h="Old validation plan"),
+                    {key: value for key, value in opportunity().items() if key != "assessment"},
+                    opportunity(extra="unexpected")]
         for bad in bad_rows:
             with self.subTest(bad=bad), patch.object(opportunities.llm, "chat_json",
                                                     return_value={"opportunities": [bad, valid]}):
@@ -144,7 +146,7 @@ class CacheTest(unittest.TestCase):
             cache.write_text("old cache", encoding="utf-8")
             self.assertEqual(opportunities.generate(snapshot(item("a")), CFG, NOW, cache), [expected])
             contents = cache.read_text(encoding="utf-8")
-            self.assertEqual(json.loads(contents), {"version": 1, "generated_at": NOW.isoformat(),
+            self.assertEqual(json.loads(contents), {"version": 2, "generated_at": NOW.isoformat(),
                                                     "expires_at": (NOW + timedelta(hours=36)).isoformat(),
                                                     "opportunities": [expected]})
             self.assertNotIn(CFG["llm"]["api_key"], contents)
@@ -155,19 +157,22 @@ class CacheTest(unittest.TestCase):
             self.assertEqual(opportunities.load_cache(cache, NOW + timedelta(hours=7), same_day=True), [])
 
     def test_load_cache_rejects_missing_corrupt_or_invalid_data(self):
-        valid = opportunity()
-        envelope = {"version": 1, "generated_at": NOW.isoformat(),
+        valid = enriched(opportunity(), "a")
+        envelope = {"version": 2, "generated_at": NOW.isoformat(),
                     "expires_at": (NOW + timedelta(hours=36)).isoformat(), "opportunities": [valid]}
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache.json"
             self.assertEqual(opportunities.load_cache(cache, NOW), [])
             cache.write_text("{not JSON", encoding="utf-8")
             self.assertEqual(opportunities.load_cache(cache, NOW), [])
-            for bad in ({"version": 2}, {"version": True}, {"expires_at": "not a date"},
+            cache.write_text(json.dumps(envelope), encoding="utf-8")
+            self.assertEqual(opportunities.load_cache(cache, NOW), [valid])
+            for bad in ({"version": 1}, {"version": True}, {"expires_at": "not a date"},
                         {"generated_at": (NOW + timedelta(seconds=1)).isoformat()},
                         {"opportunities": valid}, {"opportunities": [valid] * 3},
-                        {"opportunities": [valid, opportunity(evidence_refs=[13])]},
-                        {"opportunities": [opportunity(cost=" ")]}):
+                        {"opportunities": [valid, {**valid, "evidence_refs": [13]}]},
+                        {"opportunities": [{**valid, "assessment": " "}]},
+                        {"opportunities": [{**valid, "test_72h": "Old validation plan"}]}):
                 with self.subTest(bad=bad):
                     cache.write_text(json.dumps({**envelope, **bad}), encoding="utf-8")
                     self.assertEqual(opportunities.load_cache(cache, NOW), [])

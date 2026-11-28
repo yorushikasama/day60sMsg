@@ -93,7 +93,7 @@ def _prepare_opportunities(cfg, snapshot_path, preview):
     if preview:
         out = Path(state.BASE_DIR) / "preview" / "opportunities.html"
         out.parent.mkdir(parents=True, exist_ok=True)
-        intro = "机会实验预览" if records else "本轮没有可展示的机会建议。"
+        intro = "机会栏预览：商业机会为初步推断。" if records else "本轮没有可展示的机会线索。"
         out.write_text(email_builder.build_html(datetime.now(CST), intro, [], opportunities=records),
                        encoding="utf-8")
         log.info("机会预览已生成：%s", out)
