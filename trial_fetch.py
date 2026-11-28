@@ -18,6 +18,7 @@ _ROLES = {"primary", "reporting", "analysis", "lead"}
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".lower().split()
 _MONTH_DATE = re.compile(r"([A-Za-z]{3})\s+([0-9]{1,2}),\s+([0-9]{4})")
 _DAY_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_NDRC_DAY_DATE = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2}")
 _DEFAULT_FEED_BYTES = 2 * 1024 * 1024
 _MAX_FEED_BYTES = 8 * 1024 * 1024
 _MAX_READ_DEADLINE = 45.0
@@ -25,7 +26,10 @@ _EXCERPT_LIMIT = 360
 _HTML_LISTINGS = {
     "yicai_news_html": ("www.yicai.com", re.compile(r"/news/[0-9]+\.html")),
     "pbc_news_html": ("www.pbc.gov.cn", re.compile(r"/goutongjiaoliu/113456/113469/[0-9]+/index\.html")),
+    "mofcom_policy_html": ("wms.mofcom.gov.cn", re.compile(r"/zcfb/(?:wmzc|wmgl)/art/[0-9]{4}/art_[0-9a-f]{32}\.html")),
+    "ndrc_notices_html": ("www.ndrc.gov.cn", re.compile(r"/xwdt/tzgg/[0-9]{6}/t[0-9]{8}_[0-9]+\.html")),
 }
+_GOV_LIST_CLASSES = {"mofcom_policy_html": "bjgList_01", "ndrc_notices_html": "u-list"}
 _HTML_VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 
 
@@ -61,13 +65,15 @@ def _rss_date(entry, date_format):
     for field in ("published", "updated"):
         raw = str(entry.get(field) or "").strip()
         try:
+            if _DAY_DATE.fullmatch(raw):
+                return datetime.fromisoformat(raw).replace(tzinfo=sources.CST), "day"
             if date_format == "unix_ms" and re.fullmatch(r"[0-9]{1,16}", raw):
                 epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-                return (epoch + timedelta(milliseconds=int(raw))).astimezone(sources.CST)
+                return (epoch + timedelta(milliseconds=int(raw))).astimezone(sources.CST), None
             if date_format == "month_name" and (match := _MONTH_DATE.fullmatch(raw)):
                 month, day, year = match.groups()
                 return datetime(int(year), _MONTHS.index(month.lower()) + 1, int(day),
-                                tzinfo=sources.CST)
+                                tzinfo=sources.CST), "day"
         except (ValueError, OverflowError):
             continue
         try:
@@ -75,8 +81,8 @@ def _rss_date(entry, date_format):
         except (TypeError, ValueError, OverflowError):
             continue
         if parsed is not None:
-            return parsed
-    return None
+            return parsed, None
+    return None, None
 
 
 def _excerpt(entry, title):
@@ -118,9 +124,12 @@ def _fetch_trial_rss(source, cfg):
         if not title:
             continue
         url = _article_url(entry.get("link"))
-        items.append({"id": sources._item_id(url, title), "title": title, "url": url,
-                      "summary": _excerpt(entry, title),
-                      "published": _rss_date(entry, source.get("pubdate_format"))})
+        published, precision = _rss_date(entry, source.get("pubdate_format"))
+        item = {"id": sources._item_id(url, title), "title": title, "url": url,
+                "summary": _excerpt(entry, title), "published": published}
+        if precision:
+            item["published_precision"] = precision
+        items.append(item)
     return items
 
 
@@ -154,11 +163,12 @@ def _fetch_gov_policy_json(source, cfg):
 
 
 class _NewsListingParser(HTMLParser):
-    """Extract only the fields inside the two verified listing row structures."""
+    """Extract only fields within the source's verified listing rows."""
 
-    def __init__(self, yicai):
+    def __init__(self, kind):
         super().__init__()
-        self.yicai = yicai
+        self.yicai = kind == "yicai_news_html"
+        self.list_class = _GOV_LIST_CLASSES.get(kind)
         self.rows = []
         self._stack = []
 
@@ -176,6 +186,19 @@ class _NewsListingParser(HTMLParser):
                     part = "card_body"
                 elif parent == "card_body" and tag in {"h2", "p"}:
                     field = "title" if tag == "h2" else "summary"
+            elif self.list_class:
+                if tag == "ul" and self.list_class in classes:
+                    part, row, text = "list", None, None
+                elif parent == "list" and tag == "li":
+                    part, row, text = "row", {}, None
+                elif parent == "row" and tag == "a":
+                    field = "title"
+                    row["href"] = attrs.get("href") if "title" not in row else None
+                elif parent == "row" and tag == "span":
+                    if "date" in row:
+                        row["date"] = []  # Ambiguous date fields are not evidence of a date.
+                    else:
+                        field = "date"
             elif tag == "td":
                 part, row, text = "row", {}, None
             elif parent == "row" and tag == "font" and "newslist_style" in classes:
@@ -220,7 +243,7 @@ def _listing_article_url(base_url, href, host, article_path):
     if not href:
         return ""
     href = href.strip()
-    if "\\" in href or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in href):
+    if not href or "\\" in href or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in href):
         return ""
     try:
         url = _article_url(urljoin(base_url, href))
@@ -237,9 +260,14 @@ def _fetch_news_listing(source, cfg):
     kind = source["type"]
     host, article_path = _HTML_LISTINGS[kind]
     content, base_url = _download_feed(source, cfg)
-    if urlsplit(base_url).hostname != host:
-        raise RuntimeError(f"Unexpected host for {kind} listing")
-    parser = _NewsListingParser(yicai=kind == "yicai_news_html")
+    parts = urlsplit(base_url)
+    default_port = 443 if parts.scheme == "https" else 80
+    if parts.hostname != host or parts.port not in (None, default_port):
+        raise RuntimeError(f"Unexpected host or port for {kind} listing")
+    if kind in _GOV_LIST_CLASSES and urlsplit(source["url"]).scheme == "https" and parts.scheme != "https":
+        raise RuntimeError(f"Unexpected HTTPS downgrade for {kind} listing")
+    parser = _NewsListingParser(kind)
+    date_pattern = _NDRC_DAY_DATE if kind == "ndrc_notices_html" else _DAY_DATE
     parser.feed(content.decode("utf-8-sig"))
     parser.close()
     items = []
@@ -253,9 +281,9 @@ def _fetch_news_listing(source, cfg):
                 "summary": summary if summary != title else "", "published": None}
         # Yicai only supplies relative article times, so it has no date field.
         date = _listing_text(row, "date", 11)
-        if _DAY_DATE.fullmatch(date):
+        if date_pattern.fullmatch(date):
             try:
-                item["published"] = datetime.fromisoformat(date).replace(tzinfo=sources.CST)
+                item["published"] = datetime.fromisoformat(date.replace("/", "-")).replace(tzinfo=sources.CST)
                 item["published_precision"] = "day"
             except ValueError:
                 pass

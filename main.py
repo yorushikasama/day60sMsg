@@ -5,6 +5,7 @@
   python main.py --send-if-needed  # 仅当今天尚未发送时执行 --send（补偿 cron 用）
   python main.py --preview    # 策展并生成 preview/preview.html（不发送、不记录去重）
   python main.py --preview-trial  # 独立扩源预览，不触碰正式池和发送状态
+  python main.py --prepare-opportunities  # 从本地扩源快照生成机会缓存
   python main.py --send-test  # 发送验证 SMTP，不记录去重、不清池、不触发后置动作
   python main.py --weekly     # 汇总近 7 天存档，生成一周综述邮件
   python main.py --status     # 查看运行状态（不抓取不发送）
@@ -16,9 +17,12 @@ import logging
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 import alerting
 import config
+import email_builder
+import opportunities
 import pipeline
 import state
 from sources import CST
@@ -58,8 +62,10 @@ def build_parser():
     group.add_argument("--preview-trial", action="store_true", help="抓取扩容试验源，只写试验预览")
     group.add_argument("--trial-replay", metavar="SNAPSHOT", help="离线回放扩源试验快照")
     group.add_argument("--trial-history", action="store_true", help="只读汇总最近 7 天的扩源实抓记录")
+    group.add_argument("--prepare-opportunities", action="store_true", help="从本地扩源快照生成机会缓存")
+    parser.add_argument("--opportunity-snapshot", type=Path, metavar="SNAPSHOT", help="指定本地扩源快照")
     parser.add_argument("--trial-with-llm", action="store_true", help="显式调用已配置的模型写试验深读")
-    parser.add_argument("--preview", action="store_true", help="只生成 preview/preview.html")
+    parser.add_argument("--preview", action="store_true", help="只生成预览 HTML，不发送或写机会缓存")
     parser.add_argument("--send-test", action="store_true", help="发送验证，不记录去重、不清池")
     parser.add_argument("--weekly", action="store_true", help="汇总近 7 天存档，生成一周综述邮件")
     parser.add_argument("--status", action="store_true", help="查看运行状态（不抓取不发送）")
@@ -68,9 +74,47 @@ def build_parser():
     return parser
 
 
+def _prepare_opportunities(cfg, snapshot_path, preview):
+    from trial import _load_snapshot
+
+    if snapshot_path is None:
+        root = Path(state.BASE_DIR) / "preview" / "trial"
+        # 实抓目录按时间命名，回放目录以 replay- 开头。
+        snapshot_path = max(root.glob("[0-9]*/snapshot.json"), default=None)
+        if snapshot_path is None:
+            raise FileNotFoundError(f"{root} 下没有实抓快照；请先运行 --preview-trial")
+    snapshot = _load_snapshot(snapshot_path)
+    cache_path = pipeline.opportunity_cache_path(cfg)
+    # 显式准备允许先审核素材，再通过配置开启日报展示。
+    settings = {**(cfg.get("opportunities") or {}), "enabled": True}
+    records = opportunities.generate(snapshot, {**cfg, "opportunities": settings},
+                                     cache_path=cache_path, dry_run=preview)
+    log.info("机会准备完成：%s，%d 条有效建议", snapshot_path, len(records))
+    if preview:
+        out = Path(state.BASE_DIR) / "preview" / "opportunities.html"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        intro = "机会实验预览" if records else "本轮没有可展示的机会建议。"
+        out.write_text(email_builder.build_html(datetime.now(CST), intro, [], opportunities=records),
+                       encoding="utf-8")
+        log.info("机会预览已生成：%s", out)
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.prepare_opportunities:
+        if (args.send_test or args.weekly or args.status or args.dry_run
+                or args.no_llm or args.trial_with_llm):
+            parser.error("--prepare-opportunities 不能与正式流程或试验选项组合")
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+        try:
+            _prepare_opportunities(config.load_config(), args.opportunity_snapshot, args.preview)
+            return 0
+        except Exception:
+            log.exception("机会准备失败")
+            return 1
+    if args.opportunity_snapshot is not None:
+        parser.error("--opportunity-snapshot 需要 --prepare-opportunities")
     if args.preview_trial or args.trial_replay or args.trial_history:
         if args.preview or args.send_test or args.weekly or args.status or args.dry_run or args.no_llm:
             parser.error("试验模式不能与正式流程或其选项组合")

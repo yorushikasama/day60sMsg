@@ -11,6 +11,15 @@ YICAI = {"name": "Yicai", "type": "yicai_news_html", "section": "domestic",
 PBC = {"name": "PBC", "type": "pbc_news_html", "section": "domestic", "role": "primary",
        "url": "https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html"}
 PBC_DIR = PBC["url"].removesuffix("index.html")
+MOFCOM = {"name": "MOFCOM", "type": "mofcom_policy_html", "section": "domestic", "role": "primary",
+          "url": "https://wms.mofcom.gov.cn/zcfb/index.html"}
+NDRC = {"name": "NDRC", "type": "ndrc_notices_html", "section": "domestic", "role": "primary",
+        "url": "https://www.ndrc.gov.cn/xwdt/tzgg/"}
+BOJ = {"name": "Bank of Japan", "type": "rss", "section": "international", "role": "primary",
+       "url": "https://www.boj.or.jp/en/rss/whatsnew.xml"}
+MOFCOM_POLICY = "wmzc/art/2026/art_f053f73974fb41e59156215c7b49d117.html"
+MOFCOM_MANAGEMENT = "/zcfb/wmgl/art/2026/art_9823a241bff442cea855b026dafbe04d.html"
+NDRC_NOTICE = "./202611/t20261103_1408561.html"
 
 
 def yicai_card(href, title, summary="", css="f-db"):
@@ -98,10 +107,114 @@ class TrialSourceTests(unittest.TestCase):
         [diagnostic] = batch["sources"]
         self.assertEqual((diagnostic["status"], diagnostic["evidence"], diagnostic["undated"]), ("ok", 0, 2))
 
+    def test_boj_rss_uses_only_the_item_pubdate(self):
+        markup = '''<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Bank of Japan</title>
+          <item><title>Economic Activity, Prices, and Monetary Policy in Japan</title>
+            <description></description><pubDate>Thu, 26 Nov 2026 10:00:00 +0900</pubDate>
+            <link>http://www.boj.or.jp/en/about/press/koen_2026/ko261126a.htm</link></item>
+          <item><title>November 26, 2026 update</title>
+            <link>http://www.boj.or.jp/en/about/press/koen_2026/ko261126b.htm</link></item>
+        </channel></rss>'''
+        batch = self.capture(BOJ, markup)
+        dated, undated = batch["items"]
+        self.assertEqual(dated["published"], "2026-11-26T09:00:00+08:00")
+        self.assertNotIn("published_precision", dated)
+        self.assertIsNone(undated["published"])
+        self.assertTrue(all(i["summary"] == "" and i["link_kind"] == "original" for i in batch["items"]))
+        self.assertEqual(batch["sources"][0]["undated"], 1)
+
+    def test_trial_rss_preserves_day_precision_summary_and_safe_links(self):
+        markup = '''<rss version="2.0"><channel><title>Development Bank</title>
+          <pubDate>Fri, 27 Nov 2026 12:15:00 +0800</pubDate>
+          <item><title>New water management program</title>
+            <description>Financing was approved for improvements in water management.</description>
+            <pubDate>2026-11-27</pubDate>
+            <link>https://www.adb.org/news/water-program</link></item>
+          <item><title>Missing item date</title><link>javascript:alert(1)</link></item>
+        </channel></rss>'''
+        source = {**BOJ, "name": "ADB", "url": "https://feeds.feedburner.com/adb_news"}
+        dated, undated = self.capture(source, markup)["items"]
+        self.assertEqual(dated["published"], "2026-11-27T00:00:00+08:00")
+        self.assertEqual(dated["published_precision"], "day")
+        self.assertEqual(dated["summary"], "Financing was approved for improvements in water management.")
+        self.assertEqual(dated["url"], "https://www.adb.org/news/water-program")
+        self.assertIsNone(undated["published"])
+        self.assertEqual(undated["url"], "")
+
+    def test_mofcom_parses_policy_and_management_lists_without_inference(self):
+        markup = f'''<section class="listCon">
+          <ul class="bjgList_01">
+            <li><a href="{MOFCOM_POLICY}#top">Trade <em>policy</em> &amp; measures</a>
+              <span>\n2026-11-26\n</span></li>
+            <li><a href="wmzc/index.html">Navigation</a><span>2026-11-25</span></li>
+          </ul>
+          <ul class="bjgList_01">
+            <li><a href="{MOFCOM_MANAGEMENT}">Management rules 2026-11-27</a>
+              <p>2026-11-27 is not a date field or an excerpt.</p></li>
+            <li><span>2026-11-24</span></li>
+          </ul>
+          <ul class="txtList_02">
+            <li><a href="{MOFCOM_MANAGEMENT}">Sidebar</a><span>2026-11-27</span></li>
+          </ul>
+        </section>'''
+        batch = self.capture(MOFCOM, markup)
+        policy, management = batch["items"]
+        self.assertEqual(policy["url"], "https://wms.mofcom.gov.cn/zcfb/" + MOFCOM_POLICY)
+        self.assertEqual(policy["title"], "Trade policy & measures")
+        self.assertEqual(policy["published"], "2026-11-26T00:00:00+08:00")
+        self.assertEqual(policy["published_precision"], "day")
+        self.assertEqual(management["url"], "https://wms.mofcom.gov.cn" + MOFCOM_MANAGEMENT)
+        self.assertIsNone(management["published"])
+        self.assertNotIn("published_precision", management)
+        self.assertTrue(all(i["summary"] == "" and i["role"] == "primary" for i in batch["items"]))
+
+    def test_ndrc_takes_date_from_its_own_notice_not_the_url(self):
+        markup = f'''<ul class="u-list">
+          <li><a href="{NDRC_NOTICE}">Conservation plan</a><span>2026/11/04</span></li>
+          <li><a href="./202611/t20261125_1409000.html">No date</a>
+            <div><span>2026/11/25</span></div></li>
+          <li><a href="./202611/t20261126_1409001.html">Wrong format</a><span>2026-11-26</span></li>
+          <li><a href="./202611/t20261126_1409002.html">Invalid date</a><span>2026/02/30</span></li>
+          <li><a href="./202611/t20261126_1409003.html">Ambiguous date</a>
+            <span>2026/11/26</span><span>2026/11/27</span></li>
+        </ul>'''
+        batch = self.capture(NDRC, markup)
+        dated, *undated = batch["items"]
+        self.assertEqual(dated["url"], NDRC["url"] + NDRC_NOTICE[2:])
+        self.assertEqual(dated["published"], "2026-11-04T00:00:00+08:00")
+        self.assertEqual(dated["published_precision"], "day")
+        self.assertEqual(len(undated), 4)
+        for item in undated:
+            self.assertIsNone(item["published"])
+            self.assertNotIn("published_precision", item)
+        self.assertTrue(all(i["summary"] == "" for i in batch["items"]))
+
+    def test_new_html_sources_reject_unsafe_or_out_of_section_links(self):
+        for source, css, path in (
+            (MOFCOM, "bjgList_01", "/zcfb/" + MOFCOM_POLICY),
+            (NDRC, "u-list", "/xwdt/tzgg/" + NDRC_NOTICE[2:]),
+        ):
+            host = source["url"].split("/")[2]
+            urls = [path, path + "x", "/other" + path, "index.html",
+                    f"//{host}.example.org{path}", f"https://reader@{host}{path}",
+                    f"https://{host}:8443{path}", f"javascript:{path}"]
+            markup = f'<ul class="{css}">' + "".join(
+                f'<li><a href="{url}">Notice {i}</a></li>' for i, url in enumerate(urls)
+            ) + '</ul>'
+            with self.subTest(source=source["name"]):
+                batch = self.capture(source, markup)
+                self.assertEqual([i["url"] for i in batch["items"]], [f"https://{host}{path}"])
+                for base in (source["url"].replace(host, f"{host}:8443"),
+                             source["url"].replace("https:", "http:")):
+                    self.assertEqual(self.capture(source, markup, base=base)["sources"][0]["status"], "failed")
+
     def test_structure_drift_is_failed_not_empty(self):
         for source, markup in (
             (YICAI, '<a class="f-db" href="/news/123.html"><h2>Moved headline</h2></a>'),
             (PBC, '<td><div class="newslist_style"><a istitle="true" href="123/index.html">Moved title</a></div></td>'),
+            (MOFCOM, f'<ul class="other"><li><a href="{MOFCOM_POLICY}">Moved title</a></li></ul>'),
+            (NDRC, f'<ul class="other"><li><a href="{NDRC_NOTICE}">Moved title</a></li></ul>'),
         ):
             with self.subTest(source=source["name"]):
                 with patch.object(trial_fetch, "_download_feed", return_value=(markup.encode(), source["url"])):

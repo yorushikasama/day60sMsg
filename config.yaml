@@ -55,6 +55,13 @@ llm:
   max_total_seconds: 600 # 全部模型重试的总时限，超过则放弃并降级，确保 9 点前送达
   max_tokens: null       # 可选：限制输出长度（防止部分模型默认输出过小导致 JSON 截断）
 
+# 机会实验：日报只读已准备好的缓存，先审核再启用。
+opportunities:
+  enabled: false
+  cache_path: data/opportunities.json  # 相对路径以项目目录为准
+  max_age_hours: 36
+  max_items: 2
+
 fetch:
   window_hours: 48       # 只收录最近 N 小时发布的内容（无日期的源不受限）。
                          # 48h 而非 24h：官方博客等一手源发布频率低（几天一篇），
@@ -274,6 +281,23 @@ trial:
       role: primary
       publisher: 中国人民银行
       weight: 8
+    - name: 商务部·政策发布
+      type: mofcom_policy_html
+      url: https://wms.mofcom.gov.cn/zcfb/index.html
+      section: 国内
+      topic: 外贸政策
+      role: primary
+      publisher: 商务部
+      weight: 8
+      enabled: false  # HTTPS 握手失败；不降级到 HTTP。
+    - name: 国家发展改革委·通知公告
+      type: ndrc_notices_html
+      url: https://www.ndrc.gov.cn/xwdt/tzgg/
+      section: 国内
+      topic: 公共政策
+      role: primary
+      publisher: 国家发展改革委
+      weight: 8
     - name: 香港特区政府·新闻公报
       type: rss
       url: https://www.info.gov.hk/gia/rss/general_zh.xml
@@ -357,6 +381,23 @@ trial:
       role: primary
       publisher: 欧洲中央银行
       weight: 7
+    - name: 日本银行·最新发布
+      type: rss
+      url: https://www.boj.or.jp/en/rss/whatsnew.xml
+      section: 国际
+      topic: 货币政策
+      role: primary
+      publisher: 日本银行
+      weight: 7
+    - name: 亚洲开发银行·新闻稿
+      type: rss
+      # 亚开行官方订阅目录列出的新闻 Feed，正文链接回亚开行官网。
+      url: https://feeds.feedburner.com/adb_news
+      section: 国际
+      topic: 亚洲发展与项目融资
+      role: primary
+      publisher: 亚洲开发银行
+      weight: 6
     - name: 美国经济分析局·经济数据
       type: rss
       url: https://apps.bea.gov/rss/rss.xml

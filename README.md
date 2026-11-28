@@ -211,6 +211,21 @@ python -m unittest discover -v
 
 `--trial-history` 只读取最近 7 个北京时间自然日内的实抓快照，不访问网络、不调用模型，也不把离线回放算作新样本。它显示实际覆盖的天数、逐轮候选与摘要证据的变化，以及各源抓取成功、失败、空结果、备用和未参与的次数。建议在部署环境连续试跑一周，抽查重要事件有没有漏、选中条目能不能点回原文、材料是否提供了标题之外的信息。
 
+## 机会实验（可选）
+
+「机会实验」从扩源素材中提出可以在 72 小时内验证的低成本建议。日报默认不展示（`opportunities.enabled: false`）。先确保已有实抓快照（可单独运行 `--preview-trial` 生成）和有效的 `llm.api_key`，再运行：
+
+```bash
+python main.py --prepare-opportunities --preview            # 调用模型，只写 preview/opportunities.html
+python main.py --prepare-opportunities                      # 验证模型结果并写入缓存
+```
+
+准备命令只读取本地快照，不会抓取新闻、发信或改动正式发送状态；唯一网络访问是调用配置的模型。默认选用 `preview/trial/` 下最近的实抓快照，不选 `replay-*` 目录；可用 `--opportunity-snapshot PATH` 指定本地快照。准备命令不能和发送等运行模式组合，且不会替你开启日报展示。
+
+人工审核建议和引文后，在 `config.local.yaml` 将 `opportunities.enabled` 改为 `true`，再用 `--preview` 检查日报版式。`opportunities.cache_path` 默认是项目目录下的 `data/opportunities.json`；`max_age_hours` 默认 36 小时，可设得更短；`max_items` 默认 2 条，可设得更少。正式发送还要求缓存是北京时间当天生成的。缓存缺失、无效、过期或没有建议时，简报不显示该版块。
+
+日报预览、正式发送和 `--send-test` 只读缓存；不会在发送时另行生成机会。「机会实验」位于新闻之后、页脚之前，显示在 HTML、纯文本及正式邮件的 HTML 存档中，并附上证据编号、引文及可用的原文链接。结构化 JSON 存档、Atom、手机推送和新闻去重均不包含机会建议。
+
 ## 目录结构
 
 ```

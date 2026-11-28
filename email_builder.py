@@ -12,6 +12,7 @@
 """
 import html
 from datetime import date, datetime
+from urllib.parse import urlsplit
 
 WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 LAUNCH = date(2026, 10, 1)  # 创刊日，用于期号
@@ -48,6 +49,12 @@ SECTIONS = {
     "AI前沿": {"swatch": BASIL, "accent": BASIL_TEXT, "label": "AI 前沿"},
 }
 SECTION_DEFAULT = {"swatch": BASIL, "accent": BASIL_TEXT, "label": None}
+OPPORTUNITY_LABEL = "机会实验"
+OPPORTUNITY_FIELDS = (
+    ("why_now", "为什么是现在"), ("customer", "目标客户"),
+    ("deliverable", "交付物"), ("test_72h", "72 小时测试"),
+    ("cost", "成本"), ("stop_rule", "停止条件"),
+)
 
 
 def _esc(text):
@@ -62,7 +69,7 @@ def _vol(now):
     return max(1, (now.date() - LAUNCH).days + 1)
 
 
-def build_html(now, intro, sections, tip=""):
+def build_html(now, intro, sections, tip="", *, opportunities=()):
     date_line = f"{now.year}年{now.month}月{now.day}日 · {WEEKDAYS[now.weekday()]} · 第{_vol(now)}期"
     first_title = next((s["items"][0]["title"] for s in sections if s["items"]), "")
     # 先截断原文再转义：转义后切片会把 &#x2026; 之类实体切成半截
@@ -85,6 +92,8 @@ def build_html(now, intro, sections, tip=""):
     ]
     for sec in sections:
         parts.append(_section(sec))
+    if opportunities:
+        parts.append(_opportunity_section(opportunities))
     parts.append(_footer(now, tip))
     parts.append("</table></td></tr></table></body></html>")
     return "".join(parts)
@@ -171,7 +180,8 @@ def _item(idx, item, accent, last=False):
 
     meta_bits = [_esc(item["source"])]
     if item.get("published"):
-        meta_bits.append(f'{item["published"]:%H:%M}')
+        date_format = "%m-%d" if item.get("published_precision") == "day" else "%H:%M"
+        meta_bits.append(item["published"].strftime(date_format))
     meta = " · ".join(meta_bits)
 
     divider = (
@@ -206,6 +216,53 @@ def _item(idx, item, accent, last=False):
     )
 
 
+def _evidence_url(url):
+    if not isinstance(url, str) or any(c.isspace() or not c.isprintable() or c == "\\" for c in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme in ("http", "https") and parts.hostname and parts.username is None:
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
+def _opportunity_rows(item):
+    for key, label in OPPORTUNITY_FIELDS:
+        yield label, item[key], ""
+    if item.get("evidence"):
+        for citation in item["evidence"]:
+            label = f'证据 [{citation["ref"]}]'
+            if citation.get("source"):
+                label += f' {citation["source"]}'
+            yield label, citation["quote"], _evidence_url(citation.get("url"))
+    else:
+        for ref, quote in zip(item["evidence_refs"], item["evidence_quotes"]):
+            yield f"证据 [{ref}]", quote, ""
+
+
+def _opportunity_section(items):
+    parts = [
+        '<tr><td style="padding:28px 36px 0;">',
+        f'<div style="border-top:1px solid {HAIR};padding-top:14px;{SERIF}'
+        f'font-size:17px;font-weight:700;color:{CARAMEL};">{OPPORTUNITY_LABEL}</div>',
+    ]
+    for idx, item in enumerate(items, 1):
+        parts.append(
+            f'<div style="margin:12px 0 4px;font-size:15px;font-weight:700;color:{INK};">'
+            f'{idx:02d} · {_esc(item["title"])}</div>'
+        )
+        for label, text, url in _opportunity_rows(item):
+            link = f' <a href="{_esc(url)}" style="color:{CARAMEL};">原文</a>' if url else ""
+            parts.append(
+                f'<div style="font-size:13px;color:{BODY};line-height:1.8;">'
+                f'<strong>{_esc(label)}：</strong>{_esc(text)}{link}</div>'
+            )
+    parts.append("</td></tr>")
+    return "".join(parts)
+
+
 def _footer(now, tip):
     blocks = ['<tr><td style="padding:26px 36px 28px;">']
     if tip:
@@ -224,7 +281,7 @@ def _footer(now, tip):
     return "".join(blocks)
 
 
-def build_plain(intro, sections):
+def build_plain(intro, sections, *, opportunities=()):
     lines = []
     if intro:
         lines.append(f"【导读】{intro}\n")
@@ -236,5 +293,12 @@ def build_plain(intro, sections):
                 line += f"——{item['summary']}"
             lines.append(line)
         lines.append("")
+    if opportunities:
+        lines.append(f"■ {OPPORTUNITY_LABEL}")
+        for idx, item in enumerate(opportunities, 1):
+            lines.append(f"{idx}. {item['title']}")
+            for label, text, url in _opportunity_rows(item):
+                lines.append(f"   {label}：{text}" + (f" ({url})" if url else ""))
+            lines.append("")
     lines.append("由 day60sMsg 自动生成")
     return "\n".join(lines)

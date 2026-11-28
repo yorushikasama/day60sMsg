@@ -3,10 +3,12 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import archive
 import email_builder
 import llm
+import opportunities
 import push
 import sources
 import state
@@ -91,6 +93,28 @@ def _wait_seconds_until(hhmm):
         return 0
     return max(0, int((target - datetime.now(CST)).total_seconds()))
 
+
+def opportunity_cache_path(cfg):
+    settings = cfg.get("opportunities") or {}
+    return Path(BASE_DIR) / (settings.get("cache_path") or "data/opportunities.json")
+
+
+def _load_opportunities(cfg, now, *, same_day=False):
+    settings = cfg.get("opportunities")
+    if not isinstance(settings, dict) or settings.get("enabled") is not True:
+        return []
+    try:
+        limit = max(0, int(settings.get("max_items", 2)))
+        max_age = float(settings.get("max_age_hours", 36))
+        if limit == 0 or not max_age > 0:
+            return []
+        return opportunities.load_cache(opportunity_cache_path(cfg), now,
+                                        max_age_hours=max_age, same_day=same_day)[:limit]
+    except (TypeError, ValueError, OverflowError):
+        log.warning("机会版块配置无效，继续生成新闻简报")
+        return []
+
+
 def run_daily(cfg, send_test=False, no_llm=False, preview=False):
     """日发送流水线：策展 -> 渲染 -> （等待准点）-> 发送 -> 存档/推送/状态更新。
 
@@ -101,10 +125,19 @@ def run_daily(cfg, send_test=False, no_llm=False, preview=False):
     total = sum(len(s["items"]) for s in sections)
     log.info("策展完成：%d 个版块 %d 条", len(sections), total)
 
+    # 准点发送：策展提前完成时，等到 send_at 再发出（重试预算因此可以前置）
+    send_at = str((cfg.get("email") or {}).get("send_at") or "").strip()
+    if send_at and not (preview or send_test):
+        wait = _wait_seconds_until(send_at)
+        if wait > 0:
+            log.info("策展完成，等待 %d 秒至 %s 准点发送", wait, send_at)
+            time.sleep(wait)
+
+    # 时间戳与缓存时效都按实际发送（或预览）时刻计算。
+    now = datetime.now(CST)
+    cached = _load_opportunities(cfg, now, same_day=not (preview or send_test))
+    html_text = email_builder.build_html(now, intro, sections, tip, opportunities=cached)
     if preview:
-        now = datetime.now(CST)
-        subject = email_builder.build_subject(now)
-        html_text = email_builder.build_html(now, intro, sections, tip)
         preview_dir = os.path.join(BASE_DIR, "preview")
         os.makedirs(preview_dir, exist_ok=True)
         out = os.path.join(preview_dir, "preview.html")
@@ -113,19 +146,8 @@ def run_daily(cfg, send_test=False, no_llm=False, preview=False):
         log.info("预览已生成: %s", out)
         return
 
-    # 准点发送：策展提前完成时，等到 send_at 再发出（重试预算因此可以前置）
-    send_at = str((cfg.get("email") or {}).get("send_at") or "").strip()
-    if send_at and not send_test:
-        wait = _wait_seconds_until(send_at)
-        if wait > 0:
-            log.info("策展完成，等待 %d 秒至 %s 准点发送", wait, send_at)
-            time.sleep(wait)
-
-    # 时间戳在真正发送的这一刻捕获：日期/期号/页脚都应反映送达时间，而非策展开始时间
-    now = datetime.now(CST)
     subject = email_builder.build_subject(now)
-    html_text = email_builder.build_html(now, intro, sections, tip)
-    plain_text = email_builder.build_plain(intro, sections)
+    plain_text = email_builder.build_plain(intro, sections, opportunities=cached)
 
     send_email(cfg, subject, html_text, plain_text)
     if not send_test:
