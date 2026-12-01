@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#fefefe">
+  <meta name="description" content="日和资讯档案：检索收录的资讯，按主题、来源和日期查阅。">
+  <title>日和 · 全部资讯</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#content">跳到内容</a>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5m0-5-8 8M6 8v11h11v-5"/></symbol>
+  </svg>
+
+  <header class="masthead frame">
+    <a class="brand" href="#all" aria-label="日和，全部资讯">日和</a>
+    <nav class="sections" aria-label="主要分区">
+      <a href="#all" data-section="all" aria-current="page">全部</a>
+      <a href="#topics" data-section="topics">主题</a>
+      <a href="#sources" data-section="sources">来源</a>
+      <a href="#opportunities" data-section="opportunities">机会</a>
+    </nav>
+    <span class="folio">资讯档案</span>
+  </header>
+
+  <main class="frame" id="content" tabindex="-1">
+    <noscript><p class="state-panel">请启用 JavaScript 以查看资讯。</p></noscript>
+    <section class="page" id="all" aria-labelledby="all-title">
+      <div class="page-head">
+        <h1 id="all-title" tabindex="-1">全部资讯</h1>
+        <p class="page-note" id="coverage" hidden></p>
+      </div>
+
+      <form class="filter-form" id="filters" role="search" aria-label="检索全部资讯">
+        <div class="search-row">
+          <label class="search-field">
+            <svg aria-hidden="true"><use href="#i-search"/></svg>
+            <span class="sr-only">资讯关键词</span>
+            <input name="q" type="search" maxlength="160" placeholder="搜索标题或来源" enterkeyhint="search">
+          </label>
+          <button class="button primary-button" type="submit">搜索</button>
+        </div>
+        <div class="filter-row">
+          <label class="field">来源<select name="source" disabled><option value="">所有来源</option></select></label>
+          <label class="field">主题<select name="topic" disabled><option value="">所有主题</option></select></label>
+          <label class="field">起始日期<input name="start" type="date" aria-describedby="date-error"></label>
+          <label class="field">结束日期<input name="end" type="date" aria-describedby="date-error"></label>
+          <button class="button quiet-button" type="button" id="clear-filters">重置条件</button>
+        </div>
+        <p class="form-error" id="date-error" role="alert" hidden>结束日期不能早于起始日期。日期筛选未应用。</p>
+        <div class="catalog-note" id="filter-note" hidden>
+          <span id="filter-feedback" role="status"></span>
+          <button class="button quiet-button" id="retry-filters" type="button" hidden>重试加载选项</button>
+        </div>
+      </form>
+
+      <div class="results-head" id="results-head">
+        <h2 id="results-title" tabindex="-1">资讯列表</h2>
+        <p class="result-status" id="results-status" role="status"></p>
+      </div>
+      <div id="feed" aria-labelledby="results-title" aria-busy="true">
+        <div class="skeleton" id="feed-skeleton" aria-hidden="true"><div></div><div></div><div></div></div>
+        <div class="state-panel" id="feed-state" hidden>
+          <h3 id="feed-state-title"></h3>
+          <p id="feed-state-copy"></p>
+          <button class="button secondary-button" id="retry-feed" type="button" hidden>重试加载</button>
+        </div>
+        <ul class="news-list" id="news-list" aria-label="资讯" hidden></ul>
+      </div>
+      <div class="pagination" id="pagination" hidden>
+        <p class="form-error" id="page-error" role="alert" hidden>未能加载下一页，已显示的资讯不受影响。</p>
+        <button class="button secondary-button" id="load-more" type="button">加载更多</button>
+      </div>
+    </section>
+
+    <section class="page" id="topics" aria-labelledby="topics-title" hidden>
+      <div class="page-head"><h1 id="topics-title" tabindex="-1">主题</h1></div>
+      <p class="section-note" id="topics-status" role="status"></p>
+      <div class="skeleton compact" id="topics-skeleton" aria-hidden="true" hidden><div></div><div></div></div>
+      <button class="button secondary-button section-retry" id="retry-topics" type="button" hidden>重试加载主题</button>
+      <ul class="topic-list" id="topic-list" aria-label="主题分类" hidden></ul>
+    </section>
+
+    <section class="page" id="sources" aria-labelledby="sources-title" hidden>
+      <div class="page-head">
+        <h1 id="sources-title" tabindex="-1">来源</h1>
+        <p class="page-note" id="updated-at" hidden></p>
+      </div>
+      <p class="section-note" id="sources-status" role="status"></p>
+      <div class="skeleton compact" id="sources-skeleton" aria-hidden="true" hidden><div></div><div></div></div>
+      <button class="button secondary-button section-retry" id="retry-sources" type="button" hidden>重试加载来源</button>
+      <ul class="source-list" id="source-list" aria-label="资讯来源" hidden></ul>
+    </section>
+
+    <section class="page" id="opportunities" aria-labelledby="opportunities-title" hidden>
+      <div class="page-head"><h1 id="opportunities-title" tabindex="-1">机会</h1></div>
+      <div class="state-panel opportunity-empty">
+        <h2>暂无机会</h2>
+        <p>目前没有已发布的机会条目。</p>
+        <a class="button secondary-button" href="#all">查看全部资讯 <svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="colophon frame"><span class="brand">日和</span><span>每日一点新观察</span></footer>
+</body>
+</html>

@@ -1,0 +1,351 @@
+"""Independent public news catalog. No mail configuration or send state is loaded."""
+
+import argparse
+import base64
+from contextlib import closing
+from datetime import date, datetime
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+import sqlite3
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+
+import yaml
+
+import sources
+import trial_fetch
+
+
+ROOT = Path(__file__).resolve().parent
+PAGE_SIZE = 30
+STATUSES = {"ok", "empty", "failed", "standby"}
+ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/index.html": ("index.html", "text/html; charset=utf-8"),
+          "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8")}
+SNAPSHOT_DIR = re.compile(r"\d{8}-\d{6}-\d{6}")
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS source_runs (
+    key TEXT PRIMARY KEY, status TEXT NOT NULL, observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS items (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    source TEXT NOT NULL,
+    published TEXT,
+    date_precision TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    sort_at TEXT NOT NULL,
+    display_day TEXT NOT NULL,
+    url TEXT,
+    link_kind TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS items_order ON items(sort_at DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS items_source ON items(source_key);
+"""
+
+
+def load_registry(path):
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    registry = {}
+    for name, kind, url, section, topic, hosts in data["sources"]:
+        parts = urlsplit(url)
+        if name in registry or parts.scheme != "https" or not parts.hostname or parts.username is not None:
+            raise ValueError("Invalid public source registry")
+        extras = data.get("options", {}).get(name, {})
+        registry[name] = {"name": name, "type": kind, "url": url, "section": section,
+                          "topic": topic, "hosts": frozenset(hosts),
+                          **{key: extras[key] for key in ("query", "max_bytes", "read_deadline") if key in extras}}
+    return registry
+
+
+def capture_config(registry):
+    # Extra RSS sources use the bounded downloader and preserve date-only precision.
+    feeds = [{k: v for k, v in source.items() if k != "hosts"} for source in registry.values()]
+    return {"trial": {"fetch": {"timeout": 8, "retries": 0}, "sources_extra": feeds}}
+
+
+def writer(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def reader(path):
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.create_function("casefold", 1, str.casefold, deterministic=True)
+    return conn
+
+
+def timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(sources.CST).isoformat(timespec="microseconds") if parsed.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def text(value, limit):
+    return sources._clean(value, limit) if isinstance(value, str) else ""
+
+
+def public_link(value, source):
+    value = trial_fetch._article_url(value)
+    if not value or len(value) > 4096:
+        return None
+    parts = urlsplit(value)
+    if parts.hostname not in source["hosts"] or parts.port not in (None, 443 if parts.scheme == "https" else 80):
+        return None
+    if source["type"] == "gnews" and not parts.path.startswith(("/rss/articles/", "/articles/", "/read/")):
+        return None
+    # No query strings, fragments, account URLs, or URL credentials are exported.
+    if not parts.path or parts.path == "/" or parts.path.lower().startswith(("/login", "/account", "/oauth", "/redirect")):
+        return None
+    return urlunsplit((parts.scheme, parts.hostname, parts.path, "", ""))
+
+
+def ingest(conn, registry, snapshot):
+    observed = timestamp(snapshot.get("observed_at"))
+    if snapshot.get("version") != 1 or not observed:
+        raise ValueError("Invalid capture snapshot")
+    report = dict(new=0, repeated=0, skipped=0, without_link=0)
+    for row in snapshot.get("sources", []):
+        key, status = row.get("name"), row.get("status")
+        if key in registry and status in STATUSES:
+            conn.execute("""INSERT INTO source_runs VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET status=excluded.status, observed_at=excluded.observed_at
+                WHERE excluded.observed_at >= source_runs.observed_at""", (key, status, observed))
+    for row in snapshot.get("items", []):
+        key = row.get("source_key")
+        title = text(row.get("title"), 220)
+        upstream_id = row.get("id")
+        if key not in registry or not title or not isinstance(upstream_id, str) or not upstream_id:
+            report["skipped"] += 1
+            continue
+        source = registry[key]
+        url = public_link(row.get("url"), source)
+        kind = ("aggregator" if source["type"] in {"60s", "gnews"} else "original") if url else "missing"
+        publisher = text(row.get("source"), 100) if source["type"] == "gnews" else key
+        # Query strings are not public, but may distinguish entries on an upstream site.
+        stable_id = hashlib.sha256(f"{key}\0{upstream_id}".encode()).hexdigest()
+        seen = min(timestamp(row.get("first_seen_at")) or observed, observed)
+        published = timestamp(row.get("published"))
+        if published and published > observed:
+            published = None
+        precision = ("day" if row.get("published_precision") == "day" else "time") if published else "unknown"
+        order = published or seen
+        created = conn.execute("""INSERT OR IGNORE INTO items
+            (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (stable_id, title, key, publisher or key, published, precision, seen, observed, order,
+             order[:10], url, kind)).rowcount
+        if created:
+            report["new"] += 1
+        else:
+            report["repeated"] += 1
+            conn.execute("""UPDATE items SET first_seen=min(first_seen, ?), last_seen=max(last_seen, ?),
+                title=CASE WHEN last_seen <= ? THEN ? ELSE title END,
+                display_day=coalesce(substr(published,1,10), substr(min(first_seen, ?),1,10))
+                WHERE id=?""", (seen, observed, observed, title, seen, stable_id))
+        if not url:
+            report["without_link"] += 1
+    return report
+
+
+def backfill(conn, registry, directory):
+    totals = dict(snapshots=0, new=0, repeated=0, skipped=0, without_link=0, invalid=0)
+    for child in sorted(Path(directory).iterdir()):
+        path = child / "snapshot.json"
+        if not SNAPSHOT_DIR.fullmatch(child.name) or not path.is_file():
+            continue
+        try:
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+            with conn:
+                result = ingest(conn, registry, snapshot)
+        except (ValueError, TypeError, AttributeError):
+            totals["invalid"] += 1
+            continue
+        totals["snapshots"] += 1
+        for key, count in result.items():
+            totals[key] += count
+    return totals
+
+
+def encode_cursor(order, seq, ceiling, scope):
+    payload = json.dumps([order, seq, ceiling, scope], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(payload).decode().rstrip("=")
+
+
+def decode_cursor(value, scope):
+    try:
+        order, seq, ceiling, tag = json.loads(base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True))
+        if (timestamp(order) != order or type(seq) is not int or type(ceiling) is not int
+                or not 0 < seq <= ceiling <= (1 << 63) - 1 or not order or tag != scope):
+            raise ValueError
+        return order, seq, ceiling
+    except (ValueError, TypeError, UnicodeError) as exc:
+        raise ValueError("Invalid page cursor") from exc
+
+
+def list_items(conn, registry, filters, limit=PAGE_SIZE):
+    q, source, topic, start, end = (filters.get(key, "").strip() for key in ("q", "source", "topic", "start", "end"))
+    for value in (start, end):
+        if value and (not DAY.fullmatch(value) or date.fromisoformat(value).isoformat() != value):
+            raise ValueError("Invalid calendar date")
+    if start and end and start > end:
+        raise ValueError("Invalid date range")
+    keys = [key for key, entry in registry.items() if (not source or key == source) and (not topic or topic == entry["topic"])]
+    if not keys:
+        return {"items": [], "total": 0, "next_cursor": None}
+    scope = hashlib.sha256(json.dumps([q, source, topic, start, end]).encode()).hexdigest()[:16]
+    cursor = decode_cursor(filters["cursor"], scope) if filters.get("cursor") else None
+    ceiling = cursor[2] if cursor else conn.execute("SELECT coalesce(max(seq), 0) FROM items").fetchone()[0]
+    where = [f"source_key IN ({','.join('?' for _ in keys)})", "seq <= ?"]
+    args = [*keys, ceiling]
+    if q:
+        where.append("(instr(casefold(title), ?) > 0 OR instr(casefold(source), ?) > 0)")
+        args.extend((q.casefold(), q.casefold()))
+    if start:
+        where.append("display_day >= ?")
+        args.append(start)
+    if end:
+        where.append("display_day <= ?")
+        args.append(end)
+    clause = " AND ".join(where)
+    total = conn.execute(f"SELECT count(*) FROM items WHERE {clause}", args).fetchone()[0]
+    if cursor:
+        clause += " AND (sort_at, seq) < (?, ?)"
+        args.extend(cursor[:2])
+    rows = conn.execute(f"""SELECT seq,sort_at,id,title,source_key,source,published,date_precision,first_seen,url,link_kind
+        FROM items WHERE {clause} ORDER BY sort_at DESC,seq DESC LIMIT ?""", [*args, limit + 1]).fetchall()
+    items = [{key: row[key] for key in row.keys() if key not in {"seq", "sort_at"}} for row in rows[:limit]]
+    for item in items:
+        entry = registry[item["source_key"]]
+        item["topic"] = entry["topic"]
+        item["summary"] = ""
+        item["url"] = public_link(item["url"], entry)
+        if not item["url"]:
+            item["link_kind"] = "missing"
+    tail = rows[limit - 1] if len(rows) > limit else None
+    return {"items": items, "total": total,
+            "next_cursor": encode_cursor(tail["sort_at"], tail["seq"], ceiling, scope) if tail else None}
+
+
+def catalog(conn, registry):
+    observed = {row["key"]: row for row in conn.execute("SELECT * FROM source_runs")}
+    counts = {row[0]: row[1:] for row in conn.execute(
+        "SELECT source_key,count(*),min(first_seen) FROM items GROUP BY source_key")}
+    rows, topics, starts = [], {}, []
+    for key, entry in registry.items():
+        run = observed.get(key)
+        count, start = counts.get(key, (0, None))
+        if start:
+            starts.append(start)
+        topic = entry["topic"]
+        topics[topic] = topics.get(topic, 0) + count
+        rows.append({"key": key, "name": key, "topic": topic, "count": count,
+                     "status": run["status"] if run else "unobserved", "observed_at": run["observed_at"] if run else None})
+    return {"sources": rows, "topics": [{"name": k, "count": v} for k, v in sorted(topics.items()) if v],
+            "total": sum(topics.values()), "coverage_start": min(starts, default=None),
+            "updated_at": max((row["observed_at"] for row in rows if row["observed_at"]), default=None)}
+
+
+def parse_filters(query):
+    values = parse_qs(query, max_num_fields=6, keep_blank_values=True, errors="strict")
+    allowed = {"q": 160, "source": 120, "topic": 120, "start": 10, "end": 10, "cursor": 256}
+    if any(key not in allowed or len(row) != 1 or len(row[0]) > allowed[key] for key, row in values.items()):
+        raise ValueError("Invalid query parameters")
+    return {key: row[0] for key, row in values.items()}
+
+
+def handler_for(db, registry, web):
+    class NewsHandler(BaseHTTPRequestHandler):
+        def send_payload(self, code, payload, content_type):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+
+        def send_json(self, code, data):
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            self.send_payload(code, payload, "application/json; charset=utf-8")
+
+        def do_GET(self):
+            try:
+                request = urlsplit(self.path)
+                if request.path in {"/api/items", "/api/sources"}:
+                    filters = parse_filters(request.query)
+                    with closing(reader(db)) as conn:
+                        conn.execute("BEGIN")
+                        if request.path == "/api/sources" and filters:
+                            raise ValueError("Invalid query parameters")
+                        result = list_items(conn, registry, filters) if request.path == "/api/items" else catalog(conn, registry)
+                    self.send_json(200, result)
+                elif request.path in ASSETS:
+                    filename, content_type = ASSETS[request.path]
+                    self.send_payload(200, (web / filename).read_bytes(), content_type)
+                else:
+                    self.send_json(404, {"error": "Not found"})
+            except (ValueError, UnicodeError):
+                self.send_json(400, {"error": "Invalid query"})
+            except (OSError, sqlite3.Error):
+                self.send_json(503, {"error": "Catalog unavailable"})
+
+        do_HEAD = do_GET
+
+        def log_request(self, code="-", size="-"):
+            # Don't log readers' search terms or raw request data.
+            pass
+
+    return NewsHandler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=ROOT / "data" / "news" / "catalog.sqlite3")
+    parser.add_argument("--registry", type=Path, default=ROOT / "news_sources.yaml")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("collect")
+    backfill_cmd = commands.add_parser("backfill")
+    backfill_cmd.add_argument("directory", type=Path)
+    server = commands.add_parser("serve")
+    server.add_argument("--port", type=int, default=8766)
+    args = parser.parse_args()
+    registry = load_registry(args.registry)
+    if args.command == "serve":
+        with closing(writer(args.db)):
+            pass
+        with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(args.db, registry, ROOT / "web")) as httpd:
+            print(f"http://127.0.0.1:{args.port}/", flush=True)
+            httpd.serve_forever()
+        return
+    if args.command == "collect":
+        snapshot = trial_fetch.capture(capture_config(registry), datetime.now(sources.CST))
+        with closing(writer(args.db)) as conn, conn:
+            result = ingest(conn, registry, snapshot)
+            result["sources"] = {status: sum(row["status"] == status for row in snapshot["sources"]) for status in sorted(STATUSES)}
+    else:
+        with closing(writer(args.db)) as conn:
+            result = backfill(conn, registry, args.directory)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
