@@ -58,6 +58,15 @@ sources:
   - [Shopify·更新日志, rss, 'https://shopify.dev/changelog/feed.xml', 国际, 电商平台规则, [shopify.dev]]
   - [GitHub·更新日志, rss, 'https://github.blog/changelog/feed/', 国际, 开发平台更新, [github.blog]]
   - [Vercel·更新日志, rss, 'https://vercel.com/atom', 国际, 开发平台更新, [vercel.com]]
+  # Southeast Asian business, regional trade and automotive supply chains.
+  - [VnExpress·商业, rss, 'https://e.vnexpress.net/rss/business.rss', 国际, 东南亚, [e.vnexpress.net]]
+  - [ANTARA·商业, rss, 'https://www.antaranews.com/rss/ekonomi-bisnis.xml', 国际, 东南亚, [www.antaranews.com]]
+  - [CNBC Indonesia·市场, rss, 'https://www.cnbcindonesia.com/market/rss', 国际, 东南亚, [www.cnbcindonesia.com]]
+  - [新加坡经贸工业部·新闻室, rss, 'https://www.meti.gov.sg/newsroom/rss.xml', 国际, 东南亚, [www.meti.gov.sg]]
+  - [新加坡海事及港务管理局, rss, 'https://www.mpa.gov.sg/feeds/media-releases', 国际, 航运与供应链, [www.mpa.gov.sg]]
+  - [盖世汽车·供应链, rss, 'https://auto.gasgoo.com/Rss/ClassRss.aspx?ClassId=103', 国内, 汽车供应链, [auto.gasgoo.com]]
+  - [CnEVPost·新能源汽车, rss, 'https://cnevpost.com/feed/', 国内, 新能源汽车, [cnevpost.com]]
+  - [RCEP·官方新闻, rss, 'https://rcepsec.org/feed/', 国际, 跨境贸易规则, [rcepsec.org]]
 options:
   国家统计局·最新发布: {max_bytes: 6291456, read_deadline: 45}
   AI·Anthropic: {query: Anthropic}
