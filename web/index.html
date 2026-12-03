@@ -18,6 +18,7 @@
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.7"/><path d="m16 16 5 5"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5m0-5-8 8M6 8v11h11v-5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   </svg>
 
   <header class="masthead frame">
@@ -46,15 +47,16 @@
             <span class="sr-only">资讯关键词</span>
             <input name="q" type="search" maxlength="160" placeholder="搜索标题或来源" enterkeyhint="search">
           </label>
-          <button class="button primary-button" type="submit">搜索</button>
+          <button class="button primary-button" id="apply-filters" type="submit">应用筛选</button>
         </div>
         <div class="filter-row">
           <label class="field">来源<select name="source" disabled><option value="">所有来源</option></select></label>
           <label class="field">主题<select name="topic" disabled><option value="">所有主题</option></select></label>
-          <label class="field">起始日期<input name="start" type="date" aria-describedby="date-error"></label>
-          <label class="field">结束日期<input name="end" type="date" aria-describedby="date-error"></label>
-          <button class="button quiet-button" type="button" id="clear-filters">重置条件</button>
+          <label class="field"><span id="start-date-label">发布起始日期</span><input name="start" type="date" aria-describedby="date-error"></label>
+          <label class="field"><span id="end-date-label">发布结束日期</span><input name="end" type="date" aria-describedby="date-error"></label>
+          <button class="button quiet-button" type="button" id="clear-filters">清除筛选</button>
         </div>
+        <p class="filter-feedback" id="draft-note" role="status"></p>
         <p class="form-error" id="date-error" role="alert" hidden>结束日期不能早于起始日期。日期筛选未应用。</p>
         <div class="catalog-note" id="filter-note" hidden>
           <span id="filter-feedback" role="status"></span>
@@ -62,9 +64,31 @@
         </div>
       </form>
 
+      <div class="applied-bar" id="applied-bar" hidden>
+        <span class="toolbar-label" id="applied-label">已应用</span>
+        <ul class="applied-list" id="applied-list" aria-labelledby="applied-label"></ul>
+      </div>
+      <div class="follow-bar">
+        <button class="button quiet-button" id="save-follow" type="button" hidden>关注当前筛选</button>
+        <p class="toolbar-note" id="follow-status" role="status"></p>
+        <details class="follow-menu" id="follow-menu">
+          <summary>我的关注 <span id="follow-count"></span></summary>
+          <p class="toolbar-note" id="follow-empty">暂无关注</p>
+          <ul class="follow-list" id="follow-list" aria-label="本机保存的关注" hidden></ul>
+        </details>
+      </div>
+
       <div class="results-head" id="results-head">
-        <h2 id="results-title" tabindex="-1">资讯列表</h2>
-        <p class="result-status" id="results-status" role="status"></p>
+        <div class="results-heading">
+          <h2 id="results-title" tabindex="-1">资讯列表</h2>
+          <p class="result-status" id="results-status" role="status"></p>
+        </div>
+        <div class="results-controls">
+          <label class="field-inline">排序<select id="sort-items"><option value="">按发布时间</option><option value="collected">按收录时间</option></select></label>
+          <button class="button secondary-button" id="since-toggle" type="button" aria-pressed="false" aria-describedby="since-note">仅看新增</button>
+          <button class="button quiet-button" id="set-checkpoint" type="button">标记此刻</button>
+        </div>
+        <p class="toolbar-note since-note" id="since-note" role="status"></p>
       </div>
       <div id="feed" aria-labelledby="results-title" aria-busy="true">
         <div class="skeleton" id="feed-skeleton" aria-hidden="true"><div></div><div></div><div></div></div>

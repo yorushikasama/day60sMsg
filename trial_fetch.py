@@ -380,7 +380,20 @@ def _diagnostics(metadata, status, items=(), fresh=0):
             "undated": sum(item["published"] is None for item in items)}
 
 
-def capture(cfg, now, previous=None):
+def _failure_kind(exc):
+    errors = sources.requests.exceptions
+    if isinstance(exc, (errors.Timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, errors.HTTPError):
+        return "http"
+    if isinstance(exc, errors.RequestException):
+        return "network"
+    if isinstance(exc, (ValueError, RuntimeError, TypeError)):
+        return "parse"
+    return "other"
+
+
+def capture(cfg, now, previous=None, *, detailed=False):
     """Return a JSON-ready v1 snapshot, without writes, deduplication or item caps.
 
     ``trial.fetch`` overrides timeout, retries and window; request timeout is
@@ -390,6 +403,7 @@ def capture(cfg, now, previous=None):
     ``max_bytes`` and ``read_deadline`` (seconds), capped at 8 MiB and 45 seconds respectively.
     A naive ``now`` means CST. Freshness uses publication or first observation.
     Evidence counts items with both an original link and a feed excerpt.
+    ``detailed`` adds elapsed time and a fixed error category to source diagnostics.
     """
     if not isinstance(now, datetime):
         raise TypeError("now must be a datetime")
@@ -416,8 +430,18 @@ def capture(cfg, now, previous=None):
     def run(index, standby=False):
         source, cohort = feeds[index]
         metadata = _metadata(source, cohort, mirror_publishers)
+        started = monotonic()
+
+        def result(status, items=(), fresh=0, error=None):
+            info = _diagnostics(metadata, status, items, fresh)
+            if detailed:
+                info.update(elapsed_ms=None if status == "standby" else round((monotonic() - started) * 1000),
+                            error_kind=error)
+            return items, info
+
         if standby:
-            return [], _diagnostics(metadata, "standby")
+            return result("standby")
+        error = None
         for _ in range(1 + fetch["retries"]):
             try:
                 kind = source["type"]
@@ -432,12 +456,12 @@ def capture(cfg, now, previous=None):
                     raw = sources.FETCHERS[kind](source, fetch_cfg)
                 rows = [_normalize(item, source, metadata, now, first_seen) for item in raw]
                 items = [item for item, _ in rows]
-                return items, _diagnostics(metadata, "ok" if items else "empty", items,
-                                           sum(at >= cutoff for _, at in rows))
-            except Exception:
-                # Request/parse errors may include credential-bearing URLs or bodies.
-                continue
-        return [], _diagnostics(metadata, "failed")
+                return result("ok" if items else "empty", items, sum(at >= cutoff for _, at in rows))
+            except Exception as exc:
+                # Never expose exception text: it may contain private URLs or bodies.
+                if detailed:
+                    error = _failure_kind(exc)
+        return result("failed", error=error)
 
     def run_group(index):
         result = run(index)

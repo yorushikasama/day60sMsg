@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from collections import Counter
 from contextlib import closing
 from datetime import date, datetime
 import hashlib
@@ -21,6 +22,8 @@ import trial_fetch
 ROOT = Path(__file__).resolve().parent
 PAGE_SIZE = 30
 STATUSES = {"ok", "empty", "failed", "standby"}
+ERROR_KINDS = {"timeout", "http", "network", "parse", "limit", "other"}
+RECENT_RUN_LIMIT = 5
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/styles.css": ("styles.css", "text/css; charset=utf-8"),
@@ -31,6 +34,16 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_runs (
     key TEXT PRIMARY KEY, status TEXT NOT NULL, observed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS source_run_history (
+    key TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    count INTEGER,
+    new_count INTEGER NOT NULL,
+    error_kind TEXT,
+    elapsed_ms INTEGER,
+    PRIMARY KEY (key, observed_at)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS items (
     seq INTEGER PRIMARY KEY,
     id TEXT NOT NULL UNIQUE,
@@ -48,6 +61,7 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE INDEX IF NOT EXISTS items_order ON items(sort_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS items_source ON items(source_key);
+CREATE INDEX IF NOT EXISTS items_collected ON items(first_seen DESC, seq DESC);
 """
 
 
@@ -117,17 +131,18 @@ def public_link(value, source):
     return urlunsplit((parts.scheme, parts.hostname, parts.path, "", ""))
 
 
-def ingest(conn, registry, snapshot):
+def metric(value):
+    return value if type(value) is int and 0 <= value <= (1 << 63) - 1 else None
+
+
+def ingest(conn, registry, snapshot, *, record_history=True):
     observed = timestamp(snapshot.get("observed_at"))
     if snapshot.get("version") != 1 or not observed:
         raise ValueError("Invalid capture snapshot")
     report = dict(new=0, repeated=0, skipped=0, without_link=0)
-    for row in snapshot.get("sources", []):
-        key, status = row.get("name"), row.get("status")
-        if key in registry and status in STATUSES:
-            conn.execute("""INSERT INTO source_runs VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET status=excluded.status, observed_at=excluded.observed_at
-                WHERE excluded.observed_at >= source_runs.observed_at""", (key, status, observed))
+    diagnostics = {row["name"]: row for row in snapshot.get("sources", [])
+                   if row.get("name") in registry and row.get("status") in STATUSES}
+    additions = Counter()
     for row in snapshot.get("items", []):
         key = row.get("source_key")
         title = text(row.get("title"), 220)
@@ -154,14 +169,39 @@ def ingest(conn, registry, snapshot):
              order[:10], url, kind)).rowcount
         if created:
             report["new"] += 1
+            additions[key] += 1
         else:
             report["repeated"] += 1
-            conn.execute("""UPDATE items SET first_seen=min(first_seen, ?), last_seen=max(last_seen, ?),
-                title=CASE WHEN last_seen <= ? THEN ? ELSE title END,
-                display_day=coalesce(substr(published,1,10), substr(min(first_seen, ?),1,10))
-                WHERE id=?""", (seen, observed, observed, title, seen, stable_id))
+            old = conn.execute("""SELECT title,source,published,date_precision,first_seen,last_seen,url
+                FROM items WHERE id=?""", (stable_id,)).fetchone()
+            old_title, old_source, old_date, old_precision, old_seen, old_last, old_url = old
+            current = observed >= old_last
+            seen = min(old_seen, seen)
+            if not published or (old_date and (not current or (precision == "day" and old_precision == "time"))):
+                published, precision = old_date, old_precision
+            saved_url = public_link(old_url, source)
+            if not url or (saved_url and not current):
+                url = saved_url
+            kind = ("aggregator" if source["type"] in {"60s", "gnews"} else "original") if url else "missing"
+            order = published or seen
+            conn.execute("""UPDATE items SET title=?,source=?,published=?,date_precision=?,first_seen=?,
+                last_seen=?,sort_at=?,display_day=?,url=?,link_kind=? WHERE id=?""",
+                (title if current else old_title, (publisher or key) if current else old_source,
+                 published, precision, seen, max(old_last, observed), order, order[:10], url, kind, stable_id))
         if not url:
             report["without_link"] += 1
+    for key, row in diagnostics.items():
+        status = row["status"]
+        conn.execute("""INSERT INTO source_runs VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET status=excluded.status, observed_at=excluded.observed_at
+            WHERE excluded.observed_at > source_runs.observed_at""", (key, status, observed))
+        if record_history:
+            error = row.get("error_kind")
+            conn.execute("""INSERT OR IGNORE INTO source_run_history
+                (key,observed_at,status,count,new_count,error_kind,elapsed_ms) VALUES (?,?,?,?,?,?,?)""",
+                (key, observed, status, metric(row.get("count")), additions[key],
+                 error if status == "failed" and isinstance(error, str) and error in ERROR_KINDS else None,
+                 metric(row.get("elapsed_ms"))))
     return report
 
 
@@ -174,7 +214,7 @@ def backfill(conn, registry, directory):
         try:
             snapshot = json.loads(path.read_text(encoding="utf-8"))
             with conn:
-                result = ingest(conn, registry, snapshot)
+                result = ingest(conn, registry, snapshot, record_history=False)
         except (ValueError, TypeError, AttributeError):
             totals["invalid"] += 1
             continue
@@ -207,11 +247,20 @@ def list_items(conn, registry, filters, limit=PAGE_SIZE):
             raise ValueError("Invalid calendar date")
     if start and end and start > end:
         raise ValueError("Invalid date range")
+    sort = filters.get("sort", "published").strip() or "published"
+    since = filters.get("since", "").strip()
+    cutoff = timestamp(since)
+    if sort not in {"published", "collected"} or (since and cutoff is None):
+        raise ValueError("Invalid collection view")
+    # Calendar filters follow the selected sort. Without a publication date,
+    # the publication view still uses the first observation as before.
+    order_column = "first_seen" if sort == "collected" else "sort_at"
+    day_column = "substr(first_seen,1,10)" if sort == "collected" else "display_day"
+    scope = hashlib.sha256(json.dumps([q, source, topic, start, end, sort, cutoff]).encode()).hexdigest()[:16]
+    cursor = decode_cursor(filters["cursor"], scope) if filters.get("cursor") else None
     keys = [key for key, entry in registry.items() if (not source or key == source) and (not topic or topic == entry["topic"])]
     if not keys:
         return {"items": [], "total": 0, "next_cursor": None}
-    scope = hashlib.sha256(json.dumps([q, source, topic, start, end]).encode()).hexdigest()[:16]
-    cursor = decode_cursor(filters["cursor"], scope) if filters.get("cursor") else None
     ceiling = cursor[2] if cursor else conn.execute("SELECT coalesce(max(seq), 0) FROM items").fetchone()[0]
     where = [f"source_key IN ({','.join('?' for _ in keys)})", "seq <= ?"]
     args = [*keys, ceiling]
@@ -219,19 +268,23 @@ def list_items(conn, registry, filters, limit=PAGE_SIZE):
         where.append("(instr(casefold(title), ?) > 0 OR instr(casefold(source), ?) > 0)")
         args.extend((q.casefold(), q.casefold()))
     if start:
-        where.append("display_day >= ?")
+        where.append(f"{day_column} >= ?")
         args.append(start)
     if end:
-        where.append("display_day <= ?")
+        where.append(f"{day_column} <= ?")
         args.append(end)
+    if cutoff:
+        where.append("first_seen > ?")
+        args.append(cutoff)
     clause = " AND ".join(where)
     total = conn.execute(f"SELECT count(*) FROM items WHERE {clause}", args).fetchone()[0]
     if cursor:
-        clause += " AND (sort_at, seq) < (?, ?)"
+        clause += f" AND ({order_column}, seq) < (?, ?)"
         args.extend(cursor[:2])
-    rows = conn.execute(f"""SELECT seq,sort_at,id,title,source_key,source,published,date_precision,first_seen,url,link_kind
-        FROM items WHERE {clause} ORDER BY sort_at DESC,seq DESC LIMIT ?""", [*args, limit + 1]).fetchall()
-    items = [{key: row[key] for key in row.keys() if key not in {"seq", "sort_at"}} for row in rows[:limit]]
+    rows = conn.execute(f"""SELECT seq,{order_column} AS page_order,id,title,source_key,source,published,
+        date_precision,first_seen,url,link_kind FROM items WHERE {clause}
+        ORDER BY {order_column} DESC,seq DESC LIMIT ?""", [*args, limit + 1]).fetchall()
+    items = [{key: row[key] for key in row.keys() if key not in {"seq", "page_order"}} for row in rows[:limit]]
     for item in items:
         entry = registry[item["source_key"]]
         item["topic"] = entry["topic"]
@@ -241,7 +294,28 @@ def list_items(conn, registry, filters, limit=PAGE_SIZE):
             item["link_kind"] = "missing"
     tail = rows[limit - 1] if len(rows) > limit else None
     return {"items": items, "total": total,
-            "next_cursor": encode_cursor(tail["sort_at"], tail["seq"], ceiling, scope) if tail else None}
+            "next_cursor": encode_cursor(tail["page_order"], tail["seq"], ceiling, scope) if tail else None}
+
+
+def source_health(conn, key, latest):
+    fields = "observed_at,status,count,new_count,error_kind,elapsed_ms"
+    recent = [dict(row) for row in conn.execute(f"""SELECT {fields} FROM source_run_history
+        WHERE key=? ORDER BY observed_at DESC LIMIT ?""", (key, RECENT_RUN_LIMIT))]
+    success, added = conn.execute("""SELECT
+        max(CASE WHEN status IN ('ok','empty') THEN observed_at END),
+        max(CASE WHEN new_count > 0 THEN observed_at END)
+        FROM source_run_history WHERE key=?""", (key,)).fetchone()
+    if latest and latest["status"] in {"ok", "empty"}:
+        success = max(success or "", latest["observed_at"])
+    # Standby does not count as an attempt or reset a failure streak.
+    failures = None
+    if recent:
+        failures = conn.execute("""SELECT count(*) FROM source_run_history
+            WHERE key=? AND status='failed' AND observed_at > coalesce( (
+                SELECT max(observed_at) FROM source_run_history
+                WHERE key=? AND status IN ('ok','empty')), '')""", (key, key)).fetchone()[0]
+    return {"last_success_at": success, "last_new_at": added,
+            "consecutive_failures": failures, "recent_runs": recent}
 
 
 def catalog(conn, registry):
@@ -257,15 +331,17 @@ def catalog(conn, registry):
         topic = entry["topic"]
         topics[topic] = topics.get(topic, 0) + count
         rows.append({"key": key, "name": key, "topic": topic, "count": count,
-                     "status": run["status"] if run else "unobserved", "observed_at": run["observed_at"] if run else None})
+                     "status": run["status"] if run else "unobserved", "observed_at": run["observed_at"] if run else None,
+                     **source_health(conn, key, run)})
     return {"sources": rows, "topics": [{"name": k, "count": v} for k, v in sorted(topics.items()) if v],
             "total": sum(topics.values()), "coverage_start": min(starts, default=None),
             "updated_at": max((row["observed_at"] for row in rows if row["observed_at"]), default=None)}
 
 
 def parse_filters(query):
-    values = parse_qs(query, max_num_fields=6, keep_blank_values=True, errors="strict")
-    allowed = {"q": 160, "source": 120, "topic": 120, "start": 10, "end": 10, "cursor": 256}
+    values = parse_qs(query, max_num_fields=8, keep_blank_values=True, errors="strict")
+    allowed = {"q": 160, "source": 120, "topic": 120, "start": 10, "end": 10,
+               "cursor": 256, "sort": 9, "since": 40}
     if any(key not in allowed or len(row) != 1 or len(row[0]) > allowed[key] for key, row in values.items()):
         raise ValueError("Invalid query parameters")
     return {key: row[0] for key, row in values.items()}
@@ -337,7 +413,7 @@ def main():
             httpd.serve_forever()
         return
     if args.command == "collect":
-        snapshot = trial_fetch.capture(capture_config(registry), datetime.now(sources.CST))
+        snapshot = trial_fetch.capture(capture_config(registry), datetime.now(sources.CST), detailed=True)
         with closing(writer(args.db)) as conn, conn:
             result = ingest(conn, registry, snapshot)
             result["sources"] = {status: sum(row["status"] == status for row in snapshot["sources"]) for status in sorted(STATUSES)}

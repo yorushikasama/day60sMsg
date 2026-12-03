@@ -4,6 +4,13 @@
   const $ = id => document.getElementById(id);
   const titles = { all: '全部资讯', topics: '主题', sources: '来源', opportunities: '机会' };
   const filterKeys = ['q', 'source', 'topic', 'start', 'end'];
+  const followKeys = ['q', 'source', 'topic'];
+  const viewKeys = ['sort', 'since'];
+  const storageKeys = { follows: 'rihe.follows.v1', checkpoint: 'rihe.checkpoint.v1', visit: 'rihe.visit.v1' };
+  const maxFollows = 24;
+  const maxHistoryEntries = 6;
+  const maxHistoryRows = 120;
+  const maxHistoryPages = 5;
   const form = $('filters');
   const fields = Object.fromEntries(filterKeys.map(key => [key, form.elements.namedItem(key)]));
   const countFormat = new Intl.NumberFormat('zh-CN');
@@ -12,14 +19,21 @@
     hourCycle: 'h23', timeZone: 'Asia/Shanghai',
   });
   const sourceStatuses = new Map([
-    ['ok', '正常'], ['empty', '未发现新条目'], ['failed', '采集失败'],
+    ['ok', '正常'], ['empty', '未发现条目'], ['failed', '采集失败'],
     ['standby', '待命'], ['unobserved', '未观测'],
   ]);
-  const feed = { request: null, phase: 'idle', cursor: null, total: 0, pageError: false };
+  const feed = { request: null, phase: 'idle', cursor: null, total: 0, pageError: false, snapshot: null };
   const ids = new Set();
   const usedCursors = new Set();
-  const catalog = { phase: 'idle', data: null };
+  const catalog = { phase: 'idle', data: null, sourceNames: new Map() };
+  const pastEntries = new Map();
+  const historyPrefix = `${Date.now()}-${Math.random()}`;
+  let entryNumber = 0;
   let activeRoute;
+  let follows = readFollows();
+  let checkpoint = readStorageTime(storageKeys.checkpoint);
+  const previousVisit = readStorageTime(storageKeys.visit);
+  let visitRecorded = false;
 
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -72,12 +86,47 @@
     return Number.isSafeInteger(value) && value >= 0 ? countFormat.format(value) : null;
   }
 
-  function queryString(filters) {
+  function instant(value) {
+    const date = typeof value === 'string' && /T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? new Date(value) : null;
+    return date && Number.isFinite(date.getTime()) ? date.toISOString() : '';
+  }
+
+  function readStorage(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+
+  function writeStorage(key, value) {
+    try { localStorage.setItem(key, value); return true; } catch { return false; }
+  }
+
+  function readStorageTime(key) {
+    const time = instant(readStorage(key));
+    return time && Date.parse(time) <= Date.now() ? time : '';
+  }
+
+  function queryString(values, keys = [...filterKeys, ...viewKeys]) {
     const params = new URLSearchParams();
-    for (const key of filterKeys) {
-      if (filters[key]) params.set(key, filters[key]);
+    for (const key of keys) {
+      if (values[key]) params.set(key, values[key]);
     }
     return params.toString();
+  }
+
+  function followFilters(values) {
+    return Object.fromEntries(followKeys.map(key => [key, typeof values?.[key] === 'string' ? values[key].trim().slice(0, key === 'q' ? 160 : 256) : '']));
+  }
+
+  function readFollows() {
+    try {
+      const saved = JSON.parse(readStorage(storageKeys.follows));
+      if (!Array.isArray(saved)) return [];
+      const unique = new Map();
+      for (const filters of saved.slice(0, maxFollows).map(followFilters)) {
+        const key = queryString(filters, followKeys);
+        if (key && !unique.has(key)) unique.set(key, filters);
+      }
+      return [...unique.values()];
+    } catch { return []; }
   }
 
   function allHash(filters) {
@@ -91,7 +140,7 @@
     const page = Object.hasOwn(titles, name) ? name : 'all';
     const params = new URLSearchParams(divider < 0 ? '' : hash.slice(divider + 1));
     const filters = Object.fromEntries(filterKeys.map(key => [key, page === 'all' ? params.get(key) || '' : '']));
-    filters.q = filters.q.trim();
+    filters.q = filters.q.trim().slice(0, 160);
     for (const key of ['start', 'end']) {
       if (dayPart(filters[key]) !== filters[key]) filters[key] = '';
     }
@@ -99,7 +148,12 @@
       filters.start = '';
       filters.end = '';
     }
-    return { page, filters, query: queryString(filters) };
+    const since = page === 'all' ? params.get('since') : '';
+    const view = {
+      sort: page === 'all' && params.get('sort') === 'collected' ? 'collected' : '',
+      since: instant(since) ? since : '',
+    };
+    return { page, filters, view, query: queryString({ ...filters, ...view }) };
   }
 
   function fillSelect(field, label, entries, selected) {
@@ -134,13 +188,160 @@
     syncSelects(filters);
     $('date-error').hidden = true;
     fields.end.removeAttribute('aria-invalid');
+    renderDraft();
   }
 
-  function showRoute({ focus = false, scroll = false } = {}) {
+  function draftFilters() {
+    return Object.fromEntries(filterKeys.map(key => [key, key === 'q' ? fields[key].value.trim() : fields[key].value]));
+  }
+
+  function renderDraft() {
+    const draft = draftFilters();
+    const applied = activeRoute.filters;
+    const changed = filterKeys.some(key => draft[key] !== applied[key]);
+    $('draft-note').textContent = changed ? '筛选条件尚未应用' : '';
+    $('clear-filters').disabled = !filterKeys.some(key => draft[key] || applied[key]);
+  }
+
+  function dateBasis() {
+    return activeRoute.view.sort === 'collected' ? '收录' : '发布';
+  }
+
+  function filterLabel(key, value) {
+    const basis = dateBasis();
+    const labels = { q: '关键词', source: '来源', topic: '主题', start: `${basis}起始`, end: `${basis}结束` };
+    return `${labels[key]}：${key === 'source' ? catalog.sourceNames.get(value) || value : value}`;
+  }
+
+  function renderApplied() {
+    const { filters, view } = activeRoute;
+    const chips = filterKeys.filter(key => filters[key]).map(key => {
+      const li = node('li');
+      const label = filterLabel(key, filters[key]);
+      const chip = node('button', undefined, 'filter-chip');
+      chip.type = 'button';
+      chip.dataset.filter = key;
+      chip.setAttribute('aria-label', `移除筛选：${label}`);
+      chip.append(node('span', label), icon('close'));
+      chip.addEventListener('click', () => {
+        const retained = { ...draftFilters(), [key]: '' };
+        navigate(allHash({ ...filters, ...view, [key]: '' }));
+        for (const name of filterKeys) fields[name].value = retained[name];
+        renderDraft();
+        ($('applied-list').querySelector('button') || $('apply-filters')).focus({ preventScroll: true });
+      });
+      li.append(chip);
+      return li;
+    });
+    $('applied-list').replaceChildren(...chips);
+    $('applied-bar').hidden = !chips.length;
+  }
+
+  function renderFollows() {
+    const applied = followFilters(activeRoute.filters);
+    const signature = queryString(applied, followKeys);
+    const existing = follows.some(filters => queryString(filters, followKeys) === signature);
+    const save = $('save-follow');
+    save.hidden = !signature;
+    save.setAttribute('aria-pressed', String(existing));
+    $('follow-count').textContent = follows.length ? `· ${countText(follows.length)}` : '';
+    $('follow-empty').hidden = Boolean(follows.length);
+    const rows = follows.map(filters => {
+      const row = node('li');
+      const name = followKeys.filter(key => filters[key]).map(key => filterLabel(key, filters[key])).join(' · ');
+      const link = node('a', name, 'inline-link');
+      link.href = allHash(filters);
+      const remove = node('button', '取消关注', 'button quiet-button');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `取消关注：${name}`);
+      remove.addEventListener('click', () => {
+        if (updateFollows(filters)) $('follow-menu').querySelector('summary').focus({ preventScroll: true });
+      });
+      row.append(link, remove);
+      return row;
+    });
+    $('follow-list').replaceChildren(...rows);
+    $('follow-list').hidden = !rows.length;
+  }
+
+  function updateFollows(filters) {
+    const signature = queryString(filters, followKeys);
+    if (!signature) return false;
+    const index = follows.findIndex(saved => queryString(saved, followKeys) === signature);
+    if (index < 0 && follows.length >= maxFollows) {
+      $('follow-status').textContent = `最多保存 ${maxFollows} 项关注。`;
+      return false;
+    }
+    const next = follows.slice();
+    if (index < 0) next.push(filters);
+    else next.splice(index, 1);
+    if (!writeStorage(storageKeys.follows, JSON.stringify(next))) {
+      $('follow-status').textContent = '浏览器未允许保存关注。';
+      return false;
+    }
+    follows = next;
+    renderFollows();
+    $('follow-status').textContent = index < 0 ? '已保存到此浏览器。' : '已取消关注。';
+    return true;
+  }
+
+  function renderView() {
+    const { sort, since } = activeRoute.view;
+    const baseline = checkpoint || previousVisit;
+    const basis = dateBasis();
+    $('start-date-label').textContent = `${basis}起始日期`;
+    $('end-date-label').textContent = `${basis}结束日期`;
+    $('sort-items').value = sort;
+    $('since-toggle').disabled = !since && !baseline;
+    $('since-toggle').setAttribute('aria-pressed', String(Boolean(since)));
+    const note = $('since-note');
+    const time = stampTime(since || baseline);
+    const label = since ? '仅显示此时间后首次收录的资讯：' : checkpoint ? '新增起点：' : '上次访问：';
+    note.replaceChildren(...(time ? [node('span', label), time] : [node('span', '暂无新增起点') ]));
+  }
+
+  function renderAllControls() {
+    syncForm(activeRoute.filters);
+    renderApplied();
+    renderFollows();
+    renderView();
+  }
+
+  function nextEntry() {
+    return `${historyPrefix}-${++entryNumber}`;
+  }
+
+  function saveEntry() {
+    if (!activeRoute) return;
+    const focused = document.activeElement;
+    const list = $('news-list');
+    const row = list.contains(focused) ? focused.closest('.news-row') : null;
+    // A focus reference must not keep discarded feed rows alive.
+    const focus = list.contains(focused) && !feed.snapshot?.rows.includes(row) ? null : focused;
+    pastEntries.delete(activeRoute.entry);
+    pastEntries.set(activeRoute.entry, { scrollY: window.scrollY, focus, snapshot: activeRoute.page === 'all' ? feed.snapshot : null });
+    if (pastEntries.size > maxHistoryEntries) pastEntries.delete(pastEntries.keys().next().value);
+  }
+
+  function showRoute({ focus = false, scroll = false, restore = false } = {}) {
     if (location.hash === '#content' && activeRoute) return;
     const next = readRoute(location.hash);
+    next.entry = history.state?.archiveEntry;
+    if (!next.entry) {
+      next.entry = nextEntry();
+      history.replaceState({ archiveEntry: next.entry }, '', location.href);
+    }
     const changedPage = next.page !== activeRoute?.page;
     const changedQuery = next.query !== activeRoute?.query;
+    const changedEntry = next.entry !== activeRoute?.entry;
+    if (!changedPage && !changedQuery && !changedEntry) {
+      if (restore) return;
+      if (focus) $(`${next.page}-title`).focus({ preventScroll: true });
+      if (scroll) window.scrollTo(0, 0);
+      return;
+    }
+    saveEntry();
+    const saved = restore && pastEntries.get(next.entry);
     activeRoute = next;
 
     if (changedPage) {
@@ -153,31 +354,44 @@
     }
 
     if (next.page === 'all') {
-      syncForm(next.filters);
-      if (changedPage || changedQuery) startFeed();
-    } else if (changedPage) {
+      $('follow-status').textContent = '';
+      renderAllControls();
+      if (saved?.snapshot) restoreFeed(saved.snapshot);
+      else startFeed();
+    } else {
       cancelFeed();
     }
     if (next.page !== 'opportunities') loadCatalog();
-    if (focus) $(`${next.page}-title`).focus({ preventScroll: true });
-    if (scroll) window.scrollTo(0, 0);
+    const canRestore = saved && (next.page !== 'all' || saved.snapshot);
+    const target = canRestore && $(next.page).contains(saved.focus) ? saved.focus : $(`${next.page}-title`);
+    if (focus) target.focus({ preventScroll: true });
+    if (scroll) window.scrollTo(0, canRestore ? saved.scrollY : 0);
   }
 
   function navigate(hash, options) {
-    if (location.hash !== hash) history.pushState(null, '', hash);
+    if (location.hash !== hash) history.pushState({ archiveEntry: nextEntry() }, '', hash);
     showRoute(options);
   }
 
   function applyFilters() {
-    const filters = Object.fromEntries(filterKeys.map(key => [key, fields[key].value]));
-    filters.q = filters.q.trim();
+    const filters = draftFilters();
     const invalid = filters.start && filters.end && filters.start > filters.end;
     $('date-error').hidden = !invalid;
     if (invalid) {
       fields.end.setAttribute('aria-invalid', 'true');
+      fields.end.focus();
       return;
     }
-    navigate(allHash(filters));
+    const hash = allHash({ ...filters, ...activeRoute.view });
+    if (hash === location.hash) syncForm(activeRoute.filters);
+    else navigate(hash);
+  }
+
+  function changeView(changes) {
+    const draft = draftFilters();
+    navigate(allHash({ ...activeRoute.filters, ...activeRoute.view, ...changes }));
+    for (const key of filterKeys) fields[key].value = draft[key];
+    renderDraft();
   }
 
   async function fetchJson(url, controller) {
@@ -203,6 +417,7 @@
         sources: data.sources.filter(source => typeof source?.key === 'string' && source.key),
         topics: data.topics.filter(topic => typeof topic?.name === 'string' && topic.name),
       };
+      catalog.sourceNames = new Map(catalog.data.sources.map(source => [source.key, source.name || source.key]));
       catalog.phase = 'ready';
     } catch {
       catalog.phase = 'error';
@@ -215,7 +430,11 @@
     const loading = phase === 'loading';
     const error = phase === 'error';
     if (activeRoute.page === 'all') {
-      syncSelects({ source: fields.source.value, topic: fields.topic.value });
+      syncSelects(draftFilters());
+      if (phase === 'ready') {
+        renderApplied();
+        renderFollows();
+      }
     }
     setTimeNote('coverage', '收录起始：', calendarDay(data?.coverage_start));
     setTimeNote('updated-at', '数据更新：', stampTime(data?.updated_at) || calendarDay(data?.updated_at));
@@ -252,18 +471,59 @@
     return row;
   }
 
+  function sourceStatus(status, newCount) {
+    const key = sourceStatuses.has(status) ? status : 'unobserved';
+    const text = key === 'ok' && newCount === 0 ? '正常，未新增' : sourceStatuses.get(key);
+    return node('span', text, `source-status status-${key}`);
+  }
+
+  function sourceTime(value) {
+    return stampTime(value) || calendarDay(value) || node('span', '暂无记录');
+  }
+
+  const errorKinds = new Map([
+    ['timeout', '请求超时'], ['http', 'HTTP 错误'], ['network', '网络错误'],
+    ['parse', '解析失败'], ['format', '格式异常'], ['blocked', '请求被拒绝'],
+  ]);
+
+  function renderRun(run) {
+    const row = node('li');
+    const timing = countText(run.elapsed_ms);
+    const collected = countText(run.count);
+    const added = countText(run.new_count);
+    const stats = [collected !== null ? `读到 ${collected} 条` : '', added !== null ? `新增 ${added} 条` : '',
+      timing !== null ? `耗时 ${timing} 毫秒` : ''].filter(Boolean);
+    const error = typeof run.error_kind === 'string' && /^[a-z0-9_-]{1,48}$/i.test(run.error_kind) ?
+      errorKinds.get(run.error_kind) || `错误类型：${run.error_kind}` : '';
+    row.append(sourceTime(run.observed_at), sourceStatus(run.status, run.new_count));
+    if (stats.length) row.append(node('span', stats.join(' · '), 'run-stats'));
+    if (error) row.append(node('span', error, 'run-error'));
+    return row;
+  }
+
   function renderSource(source) {
     const row = node('li', undefined, 'source-row');
     const title = node('div', undefined, 'source-title');
-    title.append(node('h2', source.name || source.key));
+    const heading = node('h2');
+    const link = node('a', source.name || source.key, 'inline-link');
+    link.href = allHash({ source: source.key });
+    heading.append(link);
+    title.append(heading);
     if (source.topic) title.append(node('p', source.topic));
     const details = node('dl', undefined, 'source-details');
-    const status = sourceStatuses.has(source.status) ? source.status : 'unobserved';
+    const runs = Array.isArray(source.recent_runs) ? source.recent_runs.filter(run => run && typeof run === 'object') : [];
+    const latest = runs[0];
+    const sameObservation = !source.observed_at || instant(latest?.observed_at) === instant(source.observed_at);
+    const latestNewCount = latest?.status === source.status && sameObservation ? latest?.new_count : null;
     const count = countText(source.count);
+    const failures = countText(source.consecutive_failures);
     const values = [
-      ['状态', node('span', sourceStatuses.get(status), `source-status status-${status}`)],
+      ['状态', sourceStatus(source.status, latestNewCount)],
       ['收录', node('span', count !== null ? `${count} 条` : '暂无数据')],
-      ['最近观测', stampTime(source.observed_at) || calendarDay(source.observed_at) || node('span', '暂无记录')],
+      ['最近观测', sourceTime(source.observed_at)],
+      ['连续失败', node('span', failures === null ? '未知' : `${failures} 次`)],
+      ['最近成功', sourceTime(source.last_success_at)],
+      ['最近新增', sourceTime(source.last_new_at)],
     ];
     for (const [label, value] of values) {
       const detail = node('div');
@@ -272,20 +532,39 @@
       detail.append(node('dt', label), dd);
       details.append(detail);
     }
-    row.append(title, details);
+    const health = node('div', undefined, 'source-health');
+    health.append(details);
+    const history = node('details', undefined, 'source-runs');
+    history.append(node('summary', '近期采集记录'));
+    if (runs.length) {
+      const list = node('ul', undefined, 'run-list');
+      list.append(...runs.map(renderRun));
+      history.append(list);
+    } else history.append(node('p', '暂无采集记录', 'toolbar-note'));
+    health.append(history);
+    row.append(title, health);
     return row;
   }
 
   function publishedLabel(item) {
-    const label = node('span', undefined, 'news-date');
+    const label = node('div', undefined, 'news-date');
     const published = item.date_precision === 'day' ? calendarDay(item.published) :
       item.date_precision === 'time' ? stampTime(item.published) : null;
-    if (published) label.append(node('span', '发布：'), published);
+    const firstSeen = stampTime(item.first_seen);
+    const seenAt = Date.parse(instant(item.first_seen));
+    const publishedAt = Date.parse(instant(item.published) || (dayPart(item.published) ? `${dayPart(item.published)}T00:00:00+08:00` : ''));
+    const backfilled = published && firstSeen && seenAt - publishedAt >= 7 * 24 * 60 * 60 * 1000;
+    const collectionView = activeRoute.view.sort === 'collected' || Boolean(activeRoute.view.since);
+    const publishedLine = node('span', published ? '发布：' : '发布日期未知');
+    if (published) publishedLine.append(published);
+    const collectedLine = firstSeen && (backfilled || !published || collectionView) ? node('span', '首次收录：') : null;
+    if (collectedLine) collectedLine.append(firstSeen);
+    if (collectionView && collectedLine) label.append(collectedLine, publishedLine);
     else {
-      label.textContent = '发布日期未知';
-      const firstSeen = stampTime(item.first_seen);
-      if (firstSeen) label.append(node('span', ' · 首次发现：'), firstSeen);
+      label.append(publishedLine);
+      if (collectedLine) label.append(collectedLine);
     }
+    if (backfilled) label.append(node('span', '补录', 'backfill-label'));
     return label;
   }
 
@@ -317,7 +596,13 @@
     }
     const meta = node('div', undefined, 'news-meta');
     const sourceLine = node('div', undefined, 'news-source');
-    sourceLine.append(node('span', item.source || item.source_key || '来源未标明'));
+    if (typeof item.source_key === 'string' && item.source_key) {
+      const name = catalog.sourceNames.get(item.source_key) || item.source_key;
+      const source = node('a', name, 'inline-link');
+      source.href = allHash({ ...activeRoute.filters, ...activeRoute.view, source: item.source_key });
+      sourceLine.append(source);
+      if (item.source && item.source !== item.source_key && item.source !== name) sourceLine.append(node('span', item.source, 'news-publisher'));
+    } else sourceLine.append(node('span', item.source || '来源未标明'));
     if (item.topic) sourceLine.append(node('span', item.topic, 'news-topic'));
     const linkLabel = !href ? '暂无可用链接' : item.link_kind === 'original' ? '原文' :
       item.link_kind === 'aggregator' ? '聚合链接' : '外部链接';
@@ -339,8 +624,25 @@
     ids.clear();
     usedCursors.clear();
     $('news-list').replaceChildren();
-    Object.assign(feed, { phase: 'loading', cursor: null, total: 0, pageError: false });
+    Object.assign(feed, { phase: 'loading', cursor: null, total: 0, pageError: false, snapshot: null });
     loadPage();
+  }
+
+  function restoreFeed(snapshot) {
+    cancelFeed();
+    ids.clear();
+    usedCursors.clear();
+    for (const id of snapshot.ids) ids.add(id);
+    for (const cursor of snapshot.usedCursors) usedCursors.add(cursor);
+    $('news-list').replaceChildren(...snapshot.rows);
+    Object.assign(feed, { phase: 'ready', cursor: snapshot.cursor, total: snapshot.total, pageError: false, snapshot });
+    renderFeed();
+  }
+
+  function recordVisit(time) {
+    if (visitRecorded || document.visibilityState !== 'visible') return;
+    visitRecorded = true;
+    if (time > readStorageTime(storageKeys.visit)) writeStorage(storageKeys.visit, time);
   }
 
   async function loadPage(append = false) {
@@ -349,6 +651,7 @@
     const cursor = append ? feed.cursor : null;
     if (cursor !== null) params.set('cursor', cursor);
     const request = new AbortController();
+    const requestedAt = new Date().toISOString();
     feed.request = request;
     feed.pageError = false;
     renderFeed();
@@ -375,6 +678,10 @@
       feed.cursor = next !== null && !usedCursors.has(next) ? next : null;
       feed.total = data.total;
       feed.phase = 'ready';
+      recordVisit(requestedAt);
+      if (ids.size <= maxHistoryRows && usedCursors.size < maxHistoryPages) {
+        feed.snapshot = { rows: [...$('news-list').children], ids: [...ids], usedCursors: [...usedCursors], cursor: feed.cursor, total: feed.total };
+      }
     } catch {
       if (feed.request !== request) return;
       if (append) feed.pageError = true;
@@ -405,8 +712,11 @@
     $('results-status').textContent = firstLoading ? '正在加载资讯…' : error ? '' :
       loadingMore ? '正在加载更多资讯…' : `共 ${countText(total)} 条 · 已显示 ${countText(ids.size)} 条`;
     if (error || empty) {
-      $('feed-state-title').textContent = error ? '资讯加载失败' : activeRoute.query ? '没有匹配的资讯' : '暂无已收录的资讯';
-      $('feed-state-copy').textContent = error ? '请重试加载。' : activeRoute.query ? '可以减少筛选条件或换一个关键词。' : '';
+      const filtered = filterKeys.some(key => activeRoute.filters[key]);
+      const since = Boolean(activeRoute.view.since);
+      $('feed-state-title').textContent = error ? '资讯加载失败' : since ? '此时间后没有新增资讯' : filtered ? '没有匹配的资讯' : '暂无已收录的资讯';
+      $('feed-state-copy').textContent = error ? '请重试加载。' : since ? '关闭「仅看新增」可查看较早收录的资讯。' :
+        filtered ? '可以减少筛选条件或换一个关键词。' : '';
       $('feed-state-copy').hidden = !$('feed-state-copy').textContent;
     }
     $('pagination').hidden = cursor === null;
@@ -419,8 +729,40 @@
     event.preventDefault();
     applyFilters();
   });
-  for (const key of ['source', 'topic', 'start', 'end']) fields[key].addEventListener('change', applyFilters);
-  $('clear-filters').addEventListener('click', () => navigate('#all'));
+  function handleDraftChange() {
+    const { start, end } = draftFilters();
+    if (!start || !end || start <= end) {
+      fields.end.removeAttribute('aria-invalid');
+      $('date-error').hidden = true;
+    }
+    renderDraft();
+  }
+
+  form.addEventListener('input', handleDraftChange);
+  form.addEventListener('change', handleDraftChange);
+  $('clear-filters').addEventListener('click', () => {
+    const hash = allHash(activeRoute.view);
+    if (hash === location.hash) syncForm(activeRoute.filters);
+    else navigate(hash);
+    fields.q.focus({ preventScroll: true });
+  });
+  $('save-follow').addEventListener('click', () => updateFollows(followFilters(activeRoute.filters)));
+  $('sort-items').addEventListener('change', event => changeView({ sort: event.target.value }));
+  $('since-toggle').addEventListener('click', () => {
+    const since = activeRoute.view.since ? '' : checkpoint || previousVisit;
+    changeView({ since });
+    if ($('since-toggle').disabled) $('set-checkpoint').focus({ preventScroll: true });
+  });
+  $('set-checkpoint').addEventListener('click', () => {
+    const now = new Date().toISOString();
+    if (!writeStorage(storageKeys.checkpoint, now)) {
+      $('since-note').textContent = '浏览器未允许保存新增起点。';
+      return;
+    }
+    checkpoint = now;
+    if (activeRoute.view.since) changeView({ since: checkpoint });
+    else renderView();
+  });
   $('retry-feed').addEventListener('click', () => {
     $('results-title').focus({ preventScroll: true });
     startFeed();
@@ -445,6 +787,18 @@
       navigate(hash, { focus: true, scroll: true });
     }
   });
-  window.addEventListener('hashchange', () => showRoute({ focus: true, scroll: true }));
+  const showHistoryEntry = () => showRoute({ focus: true, scroll: true, restore: true });
+  window.addEventListener('popstate', showHistoryEntry);
+  window.addEventListener('hashchange', showHistoryEntry);
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    follows = readFollows();
+    checkpoint = readStorageTime(storageKeys.checkpoint);
+    if (activeRoute.page === 'all') {
+      renderFollows();
+      renderView();
+    }
+  });
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   showRoute({ scroll: location.hash !== '#content' });
 })();

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import news_feed as news
 
@@ -18,9 +19,9 @@ def article(id_, key="A", **fields):
             "published_precision": "day", **fields}
 
 
-def snapshot(items=(), status="ok"):
-    return {"version": 1, "observed_at": NOW, "items": list(items),
-            "sources": [{"name": "A", "status": status, "raw": "not public"}]}
+def snapshot(items=(), status="ok", *, observed=NOW, **diagnostic):
+    return {"version": 1, "observed_at": observed, "items": list(items),
+            "sources": [{"name": "A", "status": status, "raw": "not public", **diagnostic}]}
 
 
 class NewsCatalogTest(unittest.TestCase):
@@ -34,9 +35,13 @@ class NewsCatalogTest(unittest.TestCase):
         with closing(news.writer(self.db)):
             pass
 
-    def ingest(self, items=(), status="ok"):
+    def ingest(self, items=(), status="ok", **options):
         with closing(news.writer(self.db)) as conn, conn:
-            return news.ingest(conn, self.registry, snapshot(items, status))
+            return news.ingest(conn, self.registry, snapshot(items, status, **options))
+
+    def health(self):
+        with closing(news.reader(self.db)) as conn:
+            return news.catalog(conn, self.registry)["sources"][0]
 
     def items(self, **filters):
         with closing(news.reader(self.db)) as conn:
@@ -56,7 +61,7 @@ class NewsCatalogTest(unittest.TestCase):
         rows = [article(1), article(1, "B")]
         self.assertEqual(self.ingest(rows)["new"], 2)
         self.assertEqual(self.ingest(rows)["repeated"], 2)
-        self.ingest(status="failed")
+        self.ingest(status="failed", observed="2026-11-30T13:00:00+08:00")
         with closing(news.reader(self.db)) as conn:
             catalog = news.catalog(conn, self.registry)
             self.assertEqual(catalog["total"], 2)
@@ -107,6 +112,86 @@ class NewsCatalogTest(unittest.TestCase):
             report = news.backfill(conn, self.registry, directory)
         self.assertEqual((report["snapshots"], report["new"], report["invalid"]), (1, 1, 1))
         self.assertEqual(self.items()["total"], 1)
+        self.assertEqual(self.health()["recent_runs"], [])
+        self.assertIsNone(self.health()["last_new_at"])
+
+    def test_health_tracks_distinct_runs_and_recovery(self):
+        self.ingest([article(1)], count=1, elapsed_ms=42)
+        self.ingest([article(1)], count=1, elapsed_ms=42)
+        self.ingest([article(1)], observed="2026-11-30T12:30:00+08:00", count=1)
+        self.ingest(status="failed", observed="2026-11-30T13:00:00+08:00", error_kind="timeout")
+        self.ingest(status="failed", observed="2026-11-30T14:00:00+08:00", error_kind="private URL")
+        self.ingest(status="standby", observed="2026-11-30T15:00:00+08:00")
+        health = self.health()
+        self.assertEqual(health["consecutive_failures"], 2)
+        self.assertEqual(health["last_new_at"], news.timestamp(NOW))
+        self.assertEqual([row["new_count"] for row in health["recent_runs"]], [0, 0, 0, 0, 1])
+        self.assertEqual(health["recent_runs"][2]["error_kind"], "timeout")
+        self.assertEqual(health["recent_runs"][-1]["elapsed_ms"], 42)
+        self.assertNotIn("private URL", str(health))
+        self.ingest(status="empty", observed="2026-11-30T16:00:00+08:00", count=0)
+        health = self.health()
+        self.assertEqual(health["consecutive_failures"], 0)
+        self.assertEqual(health["last_success_at"], news.timestamp("2026-11-30T16:00:00+08:00"))
+        self.assertEqual(len(health["recent_runs"]), news.RECENT_RUN_LIMIT)
+
+    def test_legacy_database_retains_summary_without_inventing_history(self):
+        self.ingest([article(1)])
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DROP TABLE source_run_history")
+        with closing(news.writer(self.db)):
+            pass
+        health = self.health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["count"], 1)
+        self.assertEqual(health["last_success_at"], news.timestamp(NOW))
+        self.assertIsNone(health["consecutive_failures"])
+        self.assertEqual(health["recent_runs"], [])
+
+    def test_recapture_repairs_date_and_link_and_keeps_identity(self):
+        self.ingest([article(1, published=None, url="")])
+        original = self.items()["items"][0]
+        later = "2026-12-01T09:00:00+08:00"
+        self.ingest([article(1, title="Updated", published_precision="time")], observed=later)
+        self.ingest([article(1, title="Stale", published="2025-01-01T00:00:00+08:00",
+                             url="https://example.org/other")], observed=NOW)
+        self.ingest([article(1, title="Updated", published=None, url="https://offsite.example/path")],
+                    observed="2026-12-02T09:00:00+08:00")
+        result = self.items(start="2024-05-01", end="2024-05-01")["items"][0]
+        self.assertEqual(result["id"], original["id"])
+        self.assertEqual(result["published"], news.timestamp(OLD))
+        self.assertEqual(result["date_precision"], "time")
+        self.assertEqual(result["url"], "https://example.org/posts/1")
+        self.assertEqual(result["title"], "Updated")
+        self.assertEqual(result["first_seen"], original["first_seen"])
+
+    def test_collection_sort_date_and_since_across_pages(self):
+        later = "2026-12-01T09:00:00+08:00"
+        self.ingest([article(1, published=None)])
+        self.ingest([article(i) for i in range(2, 37)], observed=later)
+        self.assertEqual(self.items()["items"][0]["title"], "Article 1")
+        filters = dict(sort="collected", since="2026-11-30T04:00:00Z", start="2026-12-01", end="2026-12-01")
+        page = self.items(**filters)
+        self.assertEqual(page["total"], 35)
+        self.assertEqual(page["items"][0]["title"], "Article 36")
+        cursor = page["next_cursor"]
+        tail = self.items(**filters, cursor=cursor)
+        self.assertEqual(len(tail["items"]), 5)
+        self.assertFalse({row["id"] for row in page["items"]} & {row["id"] for row in tail["items"]})
+        with self.assertRaises(ValueError):
+            self.items(**{**filters, "sort": "published"}, cursor=cursor)
+
+    def test_detailed_capture_uses_sanitized_categories(self):
+        registry = {"A": {"name": "A", "type": "rss", "section": "test", "hosts": set()}}
+        cfg = news.capture_config(registry)
+        now = news.datetime.fromisoformat(NOW)
+        with patch.object(news.trial_fetch, "_fetch_trial_rss", side_effect=TimeoutError("private URL")):
+            detailed = news.trial_fetch.capture(cfg, now, detailed=True)["sources"][0]
+            default = news.trial_fetch.capture(cfg, now)["sources"][0]
+        self.assertEqual(detailed["error_kind"], "timeout")
+        self.assertIsInstance(detailed["elapsed_ms"], int)
+        self.assertNotIn("private URL", str(detailed))
+        self.assertNotIn("error_kind", default)
 
     def test_invalid_filters(self):
         for query in ("q=a&q=b", "url=https://example.org", "q=%FF"):
