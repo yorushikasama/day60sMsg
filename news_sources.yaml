@@ -4,7 +4,6 @@ sources:
   - [每天60秒读懂世界, 60s, 'https://60s.viki.moe/v2/60s', 国内, 国内动态, []]
   - ['每天60秒读懂世界(备用)', 60s, 'https://60s-api.viki.moe/v2/60s', 国内, 国内动态, []]
   - [BBC World, rss, 'https://feeds.bbci.co.uk/news/world/rss.xml', 国际, 全球事务, [www.bbc.com, www.bbc.co.uk]]
-  - [The Guardian World, rss, 'https://www.theguardian.com/world/rss', 国际, 全球事务, [www.theguardian.com]]
   - [Al Jazeera, rss, 'https://www.aljazeera.com/xml/rss/all.xml', 国际, 全球事务, [www.aljazeera.com]]
   - [IT之家, rss, 'https://www.ithome.com/rss/', 国内, 科技产业, [www.ithome.com, m.ithome.com]]
   - [少数派, rss, 'https://sspai.com/feed', 国内, 科技产业, [sspai.com]]
@@ -24,7 +23,6 @@ sources:
   - [国家统计局·最新发布, rss, 'https://www.stats.gov.cn/sj/zxfb/rss.xml', 国内, 宏观经济, [www.stats.gov.cn]]
   - [中新网·财经, rss, 'https://www.chinanews.com.cn/rss/finance.xml', 国内, 财经, [www.chinanews.com.cn, www.chinanews.com]]
   - [经济观察网, rss, 'https://www.eeo.com.cn/rss.xml', 国内, 财经, [www.eeo.com.cn]]
-  - [TechNode, rss, 'https://technode.com/feed/', 国内, 科技产业, [technode.com]]
   - [Pekingnology, rss, 'https://www.pekingnology.com/feed', 国内, 政策与经济, [www.pekingnology.com]]
   - [第一财经·新闻, yicai_news_html, 'https://www.yicai.com/news/', 国内, 财经, [www.yicai.com]]
   - [中国人民银行·新闻, pbc_news_html, 'https://www.pbc.gov.cn/goutongjiaoliu/113456/113469/index.html', 国内, 货币政策, [www.pbc.gov.cn]]
@@ -69,6 +67,7 @@ sources:
   - [RCEP·官方新闻, rss, 'https://rcepsec.org/feed/', 国际, 跨境贸易规则, [rcepsec.org]]
 options:
   国家统计局·最新发布: {max_bytes: 6291456, read_deadline: 45}
+  Shopify·更新日志: {max_bytes: 4194304, read_deadline: 30}
   AI·Anthropic: {query: Anthropic}
   AI·行业动态: {query: artificial intelligence}
   AI·监管政策: {query: AI regulation}
