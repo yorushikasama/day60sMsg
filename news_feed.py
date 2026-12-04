@@ -469,6 +469,15 @@ def main():
         with closing(writer(args.db)) as conn, conn:
             result = ingest(conn, registry, snapshot)
             result["sources"] = {status: sum(row["status"] == status for row in snapshot["sources"]) for status in sorted(STATUSES)}
+        # The derived index is rebuilt after ingesting so it never lags a round
+        # behind. A failure here is reported, not fatal: the catalog itself is
+        # already written and the previous index stays intact.
+        if news_events is not None:
+            try:
+                with closing(writer(args.db)) as conn:
+                    result["events"] = news_events.rebuild(conn, registry)
+            except sqlite3.Error as exc:
+                result["events"] = {"error": exc.__class__.__name__}
     else:
         with closing(writer(args.db)) as conn:
             result = backfill(conn, registry, args.directory)
