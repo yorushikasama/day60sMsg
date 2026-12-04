@@ -57,11 +57,19 @@ _GENERIC = {
 _STAGES = (
     ("日落复审", "日落复审"),
     ("期中复审", "期中复审"),
+    ("行政复审", "行政复审"),
     ("终裁", "终裁"),
     ("初裁", "初裁"),
     ("立案", "立案"),
     ("征求意见", "征求意见"),
     ("生效", "生效"),
+)
+
+# Trade-remedy notices name the product and the country of origin in the title.
+# Only these topic labels may use that structure; ordinary headlines must not.
+_CASE_TOPICS = ("贸易救济", "跨境贸易规则")
+_ORIGIN = re.compile(
+    r"^(?P<product>.+?)\s+[Ff]rom\s+(?:the\s+)?(?P<origin>[^:]{3,60}?)\s*:\s*(?P<rest>.+)$"
 )
 
 
@@ -83,6 +91,25 @@ def case_number(value):
     # A closing bracket means the label ended before it, not inside the number.
     number = re.split(r"[)）]", number, maxsplit=1)[0].strip("-_/.")
     return number if len(number) >= 3 else None
+
+
+def publisher_of(row):
+    """The actual outlet. Google News rows store it in ``source``."""
+    return (row.get("source") or row.get("source_key") or "").strip()
+
+
+def subject_of(value):
+    """Return (product, origin) when a trade-remedy title states both, else None."""
+    match = _ORIGIN.match(unicodedata.normalize("NFKC", (value or "").strip()))
+    if not match:
+        return None
+    product = re.sub(r"\s+", " ", match.group("product")).strip().casefold()
+    origin = re.sub(r"\s+", " ", match.group("origin")).strip().casefold()
+    product = re.sub(r"^(?:certain|the|a|an)\s+", "", product)
+    origin = re.sub(r"^(?:the)\s+", "", origin)
+    if len(product) < 4 or len(origin) < 3:
+        return None
+    return product, origin
 
 
 def stage_of(value):
@@ -122,7 +149,6 @@ def _load(conn):
     return conn.execute("""SELECT id,title,source_key,source,published,date_precision,
         first_seen,url,link_kind FROM items ORDER BY published IS NULL, published, first_seen, id""").fetchall()
 
-
 def _link_key(url, kind):
     return url if kind in {"original", "aggregator"} and url else ""
 
@@ -140,7 +166,24 @@ def _groups(rows):
     for (topic, number), members in sorted(cases.items()):
         yield _event_id("case", [topic, number]), "case", number, topic, members
 
-    # 2) Identical distinctive title, same publication day and topic, two sources.
+    # 1b) Trade-remedy notices in a relief-rules topic that name product and origin.
+    #     Product and country are stated facts, not a similarity guess.
+    subjects = defaultdict(list)
+    for row in rows:
+        if row["topic"] not in _CASE_TOPICS:
+            continue
+        subject = subject_of(row["title"])
+        if subject:
+            subjects[(row["topic"], *subject)].append(row)
+    for (topic, product, origin), members in sorted(subjects.items()):
+        if len(members) < 2:
+            continue
+        yield (_event_id("remedy", [topic, product, origin]), "remedy",
+               f"{product} · {origin}", topic, members)
+
+    # 2) Identical distinctive title, same publication day and topic, two publishers.
+    #    Google News rows carry the real outlet in ``source``; grouping by the
+    #    configured feed would count one article twice (aggregator + own RSS).
     same_day = defaultdict(list)
     for row in rows:
         day = _published_day(row)
@@ -148,24 +191,24 @@ def _groups(rows):
             continue
         same_day[(row["topic"], day, title_key(row["title"]))].append(row)
     for (topic, day, key), members in sorted(same_day.items()):
-        if len({row["source_key"] for row in members}) < 2:
+        # Only original documents corroborate. An aggregator hit and a syndication
+        # partner republishing the same wire copy are one report, not two, so
+        # counting them would turn a single story into an "event" by the dozen.
+        originals = [row for row in _prepare(members) if row["link_kind"] == "original"]
+        if len({publisher_of(row).casefold() for row in originals}) < 2:
             continue
-        # One original per publisher: the same article syndicated twice is not corroboration.
-        per_source = {}
-        for row in members:
-            token = _link_key(row["url"], row["link_kind"])
-            if not token:
-                continue
-            per_source.setdefault(row["source_key"], {})[token] = row
-        if len(per_source) < 2 or any(len(links) != 1 for links in per_source.values()):
-            continue
-        chosen = [next(iter(links.values())) for links in per_source.values()]
-        chosen.sort(key=lambda row: (row["source_key"], row["id"]))
-        yield _event_id("day", [topic, day, key]), "same_day", key, topic, chosen
+        yield _event_id("day", [topic, day, key]), "same_day", key, topic, members
 
 
 def _prepare(members):
-    """Drop duplicate original links and keep a deterministic order."""
+    """Drop duplicate documents and keep a deterministic order.
+
+    A document is identified by its link, so the same notice ingested twice
+    counts once. Distinct notices from one official body (an antidumping and a
+    countervailing filing on the same day) stay separate: they are different
+    documents in the same proceeding, which is exactly the timeline worth
+    showing.
+    """
     seen, kept = set(), []
     for row in members:
         token = _link_key(row["url"], row["link_kind"])

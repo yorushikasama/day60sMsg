@@ -9,19 +9,19 @@ import news_events as events
 import news_feed as news
 
 
-SOURCES = {"A": ("财经", {"example.org"}), "B": ("财经", {"example.org"}),
+SOURCES = {"A": ("贸易救济", {"example.org"}), "B": ("贸易救济", {"example.org"}),
            "C": ("货币政策", {"example.org"}), "D": ("自动驾驶", {"example.org"})}
 REGISTRY = {key: {"name": key, "type": "rss", "topic": topic, "hosts": hosts}
             for key, (topic, hosts) in SOURCES.items()}
 
 
-def item(id_, title, key="A", day="2026-11-30", url=None, precision="day", first_seen=None):
+def item(id_, title, key="A", day="2026-11-30", url=None, precision="day", first_seen=None, kind="original"):
     return {"id": id_, "title": title, "source_key": key,
             "published": f"{day}T00:00:00+08:00" if day else None,
             "date_precision": precision if day else "unknown",
             "first_seen": first_seen or f"{day or '2026-11-30'}T12:00:00+08:00",
             "url": url if url is not None else f"https://example.org/{id_}.html",
-            "link_kind": "original" if url != "" else "missing"}
+            "link_kind": "missing" if url == "" else kind}
 
 
 class EventIndexTest(unittest.TestCase):
@@ -38,7 +38,8 @@ class EventIndexTest(unittest.TestCase):
                 conn.execute("""INSERT OR IGNORE INTO items
                     (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (row["id"], row["title"], row["source_key"], row["source_key"], row["published"],
+                    (row["id"], row["title"], row["source_key"], row.get("source") or row["source_key"],
+                     row["published"],
                      row["date_precision"], row["first_seen"], row["first_seen"],
                      row["published"] or row["first_seen"], (row["published"] or row["first_seen"])[:10],
                      row["url"], row["link_kind"]))
@@ -100,6 +101,34 @@ class EventIndexTest(unittest.TestCase):
         ])
         self.assertEqual(self.listing()["total"], 0)
 
+    def test_one_outlet_reported_twice_is_not_two_publishers(self):
+        title = "Anthropic denies that Claude is trained to sabotage work"
+        rows = [item(1, title, "A")]
+        rows[0]["source"] = "TechCrunch"
+        other = item(2, title, "B", url="https://example.org/other")
+        other["source"] = "TechCrunch"
+        self.build(rows + [other])
+        self.assertEqual(self.listing()["total"], 0)
+        # Distinct outlets with distinct originals do form an event.
+        third = item(3, title, "B", url="https://example.org/third")
+        third["source"] = "The Verge"
+        self.build(rows + [other, third])
+        self.assertEqual(self.listing()["total"], 1)
+
+    def test_aggregator_hits_alone_never_corroborate(self):
+        # One wire story syndicated to many local sites: same title, same day,
+        # many "sources", but every link is an aggregator pointer.
+        title = "Anthropic begins trading in the biggest IPO on record"
+        rows = [item(index, title, "A" if index % 2 else "B",
+                     url=f"https://news.google.com/rss/articles/CBM{index}", kind="aggregator")
+                for index in range(1, 6)]
+        self.build(rows)
+        self.assertEqual(self.listing()["total"], 0)
+        # Add two real original documents and it becomes an event.
+        self.build(rows + [item(9, title, "A", url="https://example.org/a.html"),
+                           item(10, title, "B", url="https://example.org/b.html")])
+        self.assertEqual(self.listing()["total"], 1)
+
     def test_ids_are_stable_and_rebuild_is_atomic(self):
         rows = [item(1, "关于对进口钢铝产品发起保障措施调查的公告（案号：SG-2026-7）", "A"),
                 item(2, "保障措施调查听证通知（案号：SG-2026-7）", "B", day="2026-12-01")]
@@ -157,6 +186,27 @@ class EventIndexTest(unittest.TestCase):
         with self.assertRaises(HTTPError) as caught:
             urlopen(f"http://127.0.0.1:{port}/api/events?id=case-missing", timeout=5)
         self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+
+    def test_trade_remedy_product_and_origin_only_in_case_topics(self):
+        self.build([
+            item(1, "Certain Paper Plates From the People's Republic of China: Final Results", "A"),
+            item(2, "Certain Paper Plates from the People's Republic of China: Preliminary Determination", "A",
+                 day="2026-12-01"),
+            # Same product, different origin: a different case.
+            item(3, "Certain Paper Plates From India: Final Results", "A"),
+            # Same shape in an unrelated topic must not group.
+            item(4, "Widgets From Somewhere: A Feature Story", "D"),
+            item(5, "Widgets From Somewhere: Another Feature Story", "D"),
+        ])
+        listing = self.listing()
+        self.assertEqual(listing["total"], 1)
+        event = self.detail(listing["events"][0]["id"])
+        self.assertEqual(event["kind"], "remedy")
+        self.assertEqual({row["id"] for row in event["items"]}, {"1", "2"})
+        self.assertEqual(events.subject_of("Certain Paper Plates From China: Final Results"),
+                         ("paper plates", "china"))
+        self.assertIsNone(events.subject_of("TRA proposes new anti-dumping measure on boom lifts"))
 
     def test_case_number_parsing_is_explicit_only(self):
         self.assertEqual(events.case_number("反倾销调查（案号：AD-2026-15）"), "AD-2026-15")
