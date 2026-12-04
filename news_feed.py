@@ -350,6 +350,11 @@ def event_response(conn, registry, filters):
     allowed = {"id", "cursor"}
     if any(key not in allowed for key in filters):
         raise ValueError("Invalid query parameters")
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+    if table is None:
+        # The derived index has not been built yet; this is an empty index, not a failure.
+        return None if filters.get("id", "").strip() else {"events": [], "total": 0, "next_cursor": None}
     event_id = filters.get("id", "").strip()
     if event_id:
         event = news_events.get_event(conn, event_id)

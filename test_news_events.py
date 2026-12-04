@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -137,6 +138,25 @@ class EventIndexTest(unittest.TestCase):
         self.assertIsNone(self.detail("case-missing"))
         with self.assertRaises(ValueError):
             self.listing(cursor="broken")
+
+    def test_api_is_empty_not_an_error_before_index_exists(self):
+        import threading
+        from contextlib import closing
+        from http.server import ThreadingHTTPServer
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), news.handler_for(self.db, REGISTRY, Path("web")))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        with urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.load(response), {"events": [], "total": 0, "next_cursor": None})
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(f"http://127.0.0.1:{port}/api/events?id=case-missing", timeout=5)
+        self.assertEqual(caught.exception.code, 404)
 
     def test_case_number_parsing_is_explicit_only(self):
         self.assertEqual(events.case_number("反倾销调查（案号：AD-2026-15）"), "AD-2026-15")
