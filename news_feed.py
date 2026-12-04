@@ -18,6 +18,11 @@ import yaml
 import sources
 import trial_fetch
 
+try:
+    import news_events
+except ImportError:  # The event index is optional for the mail-adjacent tooling.
+    news_events = None
+
 
 ROOT = Path(__file__).resolve().parent
 PAGE_SIZE = 30
@@ -338,10 +343,40 @@ def catalog(conn, registry):
             "updated_at": max((row["observed_at"] for row in rows if row["observed_at"]), default=None)}
 
 
+def event_response(conn, registry, filters):
+    """Serve the optional event index. Unknown ids return None (a 404)."""
+    if news_events is None:
+        raise ValueError("Event index unavailable")
+    allowed = {"id", "cursor"}
+    if any(key not in allowed for key in filters):
+        raise ValueError("Invalid query parameters")
+    event_id = filters.get("id", "").strip()
+    if event_id:
+        event = news_events.get_event(conn, event_id)
+        if event is None:
+            return None
+        items = []
+        for row in event.pop("items"):
+            source = registry.get(row["source_key"])
+            if source is None:
+                continue
+            row["url"] = public_link(row["url"], source)
+            if not row["url"]:
+                row["link_kind"] = "missing"
+            row["stage"] = news_events.stage_of(row["title"])
+            items.append(row)
+        event["items"] = items
+        return event
+    existing = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+    if not existing:
+        return {"events": [], "total": 0, "next_cursor": None}
+    return news_events.list_events(conn, cursor=filters.get("cursor", "").strip())
+
+
 def parse_filters(query):
     values = parse_qs(query, max_num_fields=8, keep_blank_values=True, errors="strict")
     allowed = {"q": 160, "source": 120, "topic": 120, "start": 10, "end": 10,
-               "cursor": 256, "sort": 9, "since": 40}
+               "cursor": 256, "sort": 9, "since": 40, "id": 64}
     if any(key not in allowed or len(row) != 1 or len(row[0]) > allowed[key] for key, row in values.items()):
         raise ValueError("Invalid query parameters")
     return {key: row[0] for key, row in values.items()}
@@ -366,14 +401,20 @@ def handler_for(db, registry, web):
         def do_GET(self):
             try:
                 request = urlsplit(self.path)
-                if request.path in {"/api/items", "/api/sources"}:
+                if request.path in {"/api/items", "/api/sources", "/api/events"}:
                     filters = parse_filters(request.query)
                     with closing(reader(db)) as conn:
                         conn.execute("BEGIN")
                         if request.path == "/api/sources" and filters:
                             raise ValueError("Invalid query parameters")
-                        result = list_items(conn, registry, filters) if request.path == "/api/items" else catalog(conn, registry)
-                    self.send_json(200, result)
+                        if request.path == "/api/events":
+                            result = event_response(conn, registry, filters)
+                        else:
+                            result = list_items(conn, registry, filters) if request.path == "/api/items" else catalog(conn, registry)
+                    if result is None:
+                        self.send_json(404, {"error": "Not found"})
+                    else:
+                        self.send_json(200, result)
                 elif request.path in ASSETS:
                     filename, content_type = ASSETS[request.path]
                     self.send_payload(200, (web / filename).read_bytes(), content_type)
@@ -399,6 +440,7 @@ def main():
     parser.add_argument("--registry", type=Path, default=ROOT / "news_sources.yaml")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect")
+    commands.add_parser("reindex-events")
     backfill_cmd = commands.add_parser("backfill")
     backfill_cmd.add_argument("directory", type=Path)
     server = commands.add_parser("serve")
@@ -412,7 +454,12 @@ def main():
             print(f"http://127.0.0.1:{args.port}/", flush=True)
             httpd.serve_forever()
         return
-    if args.command == "collect":
+    if args.command == "reindex-events":
+        if news_events is None:
+            raise SystemExit("Event index module is unavailable")
+        with closing(writer(args.db)) as conn, conn:
+            result = news_events.rebuild(conn, registry)
+    elif args.command == "collect":
         snapshot = trial_fetch.capture(capture_config(registry), datetime.now(sources.CST), detailed=True)
         with closing(writer(args.db)) as conn, conn:
             result = ingest(conn, registry, snapshot)
