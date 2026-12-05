@@ -50,6 +50,7 @@ CREATE INDEX IF NOT EXISTS event_items_members ON event_items(item_id);
 """
 
 LIST_LIMIT = 20
+KINDS = ("case", "remedy", "same_day")
 
 _CASE_LABELS = re.compile(
     r"(?:案号|案件编号|调查编号|案件号|Case\s*(?:No\.?|Number))\s*[：:#]?\s*"
@@ -244,8 +245,8 @@ def _policy_digest(registry):
     rules = sorted((key, source.get("type"), source.get("topic"),
                     source.get("case_authority"), sorted(source.get("hosts", ())))
                    for key, source in registry.items())
-    # Bump the version when the indexing or link rules change.
-    return hashlib.sha256(json.dumps([1, rules], separators=(",", ":")).encode()).hexdigest()
+    # Bump the version when the indexing, headline or link rules change.
+    return hashlib.sha256(json.dumps([2, rules], separators=(",", ":")).encode()).hexdigest()
 
 
 def index_is_current(conn, registry):
@@ -276,8 +277,12 @@ def rebuild(conn, registry, *, public_link):
         if len(kept) < 2:
             continue
         days = [row["published"][:10] for row in kept if row["published"]]
-        activity = max((row["published"] or row["first_seen"]) for row in kept)
-        headline = min((row["title"] for row in kept), key=lambda value: (len(value), value))
+        # The headline is the latest document, so a listing shows what is new.
+        # Among same-day documents the most descriptive title wins.
+        latest = max(kept, key=lambda row: (row["published"] or row["first_seen"], row["first_seen"],
+                                            len(row["title"]), row["title"]))
+        activity = latest["published"] or latest["first_seen"]
+        headline = latest["title"]
         if kind == "case" and normalize_case_number(case_number(headline)) != title:
             headline = f"{title} · {headline}"
         prepared.append((event_id, kind, headline, topic,
@@ -315,13 +320,21 @@ def _decode(value):
         raise ValueError("Invalid event cursor") from exc
 
 
-def list_events(conn, limit=LIST_LIMIT, cursor=""):
-    where, args = "", []
+def list_events(conn, limit=LIST_LIMIT, cursor="", kinds=None):
+    """One page of events, newest activity first. ``kinds`` restricts the rule."""
+    scope, scope_args = "", []
+    if kinds:
+        if not set(kinds) <= set(KINDS):
+            raise ValueError("Unknown event kind")
+        scope = f" WHERE kind IN ({','.join('?' for _ in kinds)})"
+        scope_args = list(kinds)
+    # The total covers the whole group; only the page rows stop at the cursor.
+    total = conn.execute(f"SELECT count(*) FROM events{scope}", scope_args).fetchone()[0]
+    where, args = scope, list(scope_args)
     if cursor:
         activity, event_id = _decode(cursor)
-        where = " WHERE (last_activity, id) < (?, ?)"
-        args = [activity, event_id]
-    total = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+        where += (" AND " if scope else " WHERE ") + "(last_activity, id) < (?, ?)"
+        args.extend((activity, event_id))
     rows = conn.execute(f"""SELECT id,kind,title,topic,first_day,last_day,last_activity,item_count
         FROM events{where} ORDER BY last_activity DESC, id DESC LIMIT ?""", [*args, limit + 1]).fetchall()
     tail = rows[limit - 1] if len(rows) > limit else None

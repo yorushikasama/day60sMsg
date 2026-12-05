@@ -2,7 +2,7 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
-  const titles = { all: '全部资讯', topics: '主题', sources: '来源', opportunities: '机会' };
+  const titles = { all: '全部资讯', topics: '主题', sources: '来源', events: '事件', opportunities: '机会' };
   const filterKeys = ['q', 'source', 'topic', 'start', 'end'];
   const followKeys = ['q', 'source', 'topic'];
   const viewKeys = ['sort', 'since'];
@@ -27,6 +27,13 @@
   const usedCursors = new Set();
   const catalog = { phase: 'idle', data: null, sourceNames: new Map() };
   const pastEntries = new Map();
+  const eventGroups = {
+    case: { label: '案号进展', unit: '份文书', empty: '同一案号下至少两份官方文书，才会形成案件进展。' },
+    remedy: { label: '产品与产地聚类', unit: '条公告', empty: '暂无可以归类的产品与产地公告。' },
+  };
+  const eventState = Object.fromEntries(Object.keys(eventGroups).map(kind => [kind,
+    { request: null, phase: 'idle', cursor: null, total: 0, pageError: false, seen: new Set(), usedCursors: new Set() }]));
+  const documentRequests = new WeakMap();
   const historyPrefix = `${Date.now()}-${Math.random()}`;
   let entryNumber = 0;
   let activeRoute;
@@ -361,6 +368,8 @@
     } else {
       cancelFeed();
     }
+    if (next.page === 'events') startEvents();
+    else cancelEvents();
     if (next.page !== 'opportunities') loadCatalog();
     const canRestore = saved && (next.page !== 'all' || saved.snapshot);
     const target = canRestore && $(next.page).contains(saved.focus) ? saved.focus : $(`${next.page}-title`);
@@ -726,6 +735,218 @@
     $('load-more').textContent = loadingMore ? '正在加载…' : pageError ? '重试加载下一页' : '加载更多';
   }
 
+  function eventNode(kind, part) {
+    return $(`event-${kind}-${part}`);
+  }
+
+  function cancelEvents() {
+    for (const state of Object.values(eventState)) {
+      const request = state.request;
+      state.request = null;
+      request?.abort();
+    }
+    for (const details of document.querySelectorAll('#events .event')) {
+      documentRequests.get(details)?.abort();
+      documentRequests.delete(details);
+    }
+  }
+
+  function startEvents() {
+    cancelEvents();
+    for (const kind of Object.keys(eventGroups)) startEventGroup(kind);
+  }
+
+  function startEventGroup(kind) {
+    const state = eventState[kind];
+    Object.assign(state, { phase: 'loading', cursor: null, total: 0, pageError: false });
+    state.seen.clear();
+    state.usedCursors.clear();
+    eventNode(kind, 'list').replaceChildren();
+    loadEventPage(kind);
+  }
+
+  function eventHeadline(kind, value) {
+    const title = typeof value === 'string' ? value : '';
+    if (kind === 'case') {
+      const divider = title.indexOf(' · ');
+      return divider > 0 ? [title.slice(0, divider), title.slice(divider + 3)] : [title, ''];
+    }
+    // A product headline reads "Product From Origin: latest notice".
+    const match = title.match(/^(.+?)\s+[Ff]rom\s+(?:the\s+)?(.+?)\s*:\s*(.+)$/);
+    return match ? [`${match[1]} · ${match[2]}`, match[3]] : [title, ''];
+  }
+
+  function eventPeriod(event) {
+    const first = dayPart(event.first_day);
+    const last = dayPart(event.last_day);
+    if (!first || !last) return '';
+    return first === last ? first : `${first} 至 ${last}`;
+  }
+
+  function renderEvent(kind, event) {
+    const row = node('li', undefined, 'event-row');
+    const details = node('details', undefined, 'event');
+    const summary = node('summary', undefined, 'event-summary');
+    const [heading, latest] = eventHeadline(kind, event.title);
+    const count = countText(event.item_count);
+    summary.append(node('h3', heading || '未提供标题', 'event-kicker'));
+    if (latest) summary.append(node('span', latest, 'event-title'));
+    summary.append(node('span', [event.topic, eventPeriod(event), count !== null ? `${count} ${eventGroups[kind].unit}` : '']
+      .filter(Boolean).join(' · '), 'event-meta'));
+    summary.append(icon('chevron'));
+    const body = node('div', undefined, 'event-detail');
+    details.append(summary, body);
+    details.addEventListener('toggle', () => {
+      if (details.open) loadEventDocuments(details, event, body);
+      else {
+        documentRequests.get(details)?.abort();
+        documentRequests.delete(details);
+      }
+    });
+    row.append(details);
+    return row;
+  }
+
+  async function loadEventDocuments(details, event, body) {
+    if (details.dataset.loaded === 'ready') return;
+    documentRequests.get(details)?.abort();
+    const request = new AbortController();
+    documentRequests.set(details, request);
+    body.setAttribute('aria-busy', 'true');
+    body.replaceChildren(node('p', '正在加载文书…', 'toolbar-note'));
+    try {
+      const data = await fetchJson(`/api/events?id=${encodeURIComponent(event.id)}`, request);
+      if (documentRequests.get(details) !== request) return;
+      if (data?.id !== event.id || !Array.isArray(data.items)) throw new Error('Invalid event');
+      body.replaceChildren(...renderEventDocuments(data));
+      details.dataset.loaded = 'ready';
+    } catch {
+      if (documentRequests.get(details) !== request) return;
+      details.dataset.loaded = 'error';
+      const retry = node('button', '重试加载', 'button secondary-button');
+      retry.type = 'button';
+      retry.addEventListener('click', () => loadEventDocuments(details, event, body));
+      body.replaceChildren(node('p', '文书加载失败。', 'toolbar-note'), retry);
+    }
+    if (documentRequests.get(details) !== request) return;
+    documentRequests.delete(details);
+    body.removeAttribute('aria-busy');
+  }
+
+  function renderDocument(item) {
+    const row = node('li', undefined, 'event-document');
+    const date = node('div', undefined, 'document-date');
+    const published = item.date_precision === 'day' ? calendarDay(item.published) :
+      item.date_precision === 'time' ? stampTime(item.published) : null;
+    date.append(node('span', published ? '发布：' : '发布日期未知'));
+    if (published) date.append(published);
+    const title = node('div', undefined, 'document-title');
+    const text = typeof item.title === 'string' && item.title ? item.title : '未提供标题';
+    const href = item.link_kind === 'missing' ? null : safeLink(item.url);
+    if (href) {
+      const link = node('a', text);
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.append(icon('external'), node('span', '（在新标签页打开）', 'sr-only'));
+      title.append(link);
+    } else {
+      title.textContent = text;
+    }
+    const meta = node('div', undefined, 'document-meta');
+    const name = catalog.sourceNames.get(item.source_key) || item.source || item.source_key;
+    if (typeof item.source_key === 'string' && item.source_key) {
+      const source = node('a', name, 'inline-link');
+      source.href = allHash({ source: item.source_key });
+      meta.append(source);
+    } else meta.append(node('span', name || '来源未标明'));
+    if (item.stage) meta.append(node('span', item.stage, 'event-stage'));
+    const linkLabel = !href ? '暂无可用链接' : item.link_kind === 'original' ? '原文' :
+      item.link_kind === 'aggregator' ? '聚合链接' : '外部链接';
+    meta.append(node('span', linkLabel, 'link-kind'));
+    row.append(date, title, meta);
+    return row;
+  }
+
+  function renderEventDocuments(event) {
+    if (!event.items.length) return [node('p', '暂无可展示的文书。', 'toolbar-note')];
+    const list = node('ol', undefined, 'event-timeline');
+    // The index stores documents oldest first; readers look for the latest step first.
+    for (const item of [...event.items].reverse()) list.append(renderDocument(item));
+    return [node('p', '最新在前', 'toolbar-note'), list];
+  }
+
+  async function loadEventPage(kind, append = false) {
+    const state = eventState[kind];
+    if (state.request || (append && state.cursor === null)) return;
+    const params = new URLSearchParams({ kind });
+    const cursor = append ? state.cursor : null;
+    if (cursor !== null) params.set('cursor', cursor);
+    const request = new AbortController();
+    state.request = request;
+    state.pageError = false;
+    renderEventGroup(kind);
+
+    let firstAdded;
+    try {
+      const data = await fetchJson(`/api/events?${params}`, request);
+      if (state.request !== request) return;
+      if (!Array.isArray(data?.events) || countText(data.total) === null) throw new Error('Invalid events page');
+      const fragment = document.createDocumentFragment();
+      for (const event of data.events) {
+        if (!event || typeof event.id !== 'string' || !event.id || state.seen.has(event.id)) continue;
+        const row = renderEvent(kind, event);
+        state.seen.add(event.id);
+        firstAdded ||= row.querySelector('summary');
+        fragment.append(row);
+      }
+      eventNode(kind, 'list').append(fragment);
+      if (cursor !== null) state.usedCursors.add(cursor);
+      const next = data.next_cursor == null || data.next_cursor === '' ? null : String(data.next_cursor);
+      state.cursor = next !== null && !state.usedCursors.has(next) ? next : null;
+      state.total = data.total;
+      state.phase = 'ready';
+    } catch {
+      if (state.request !== request) return;
+      if (append) state.pageError = true;
+      else state.phase = 'error';
+    }
+    if (state.request !== request) return;
+    const moveFocus = append && !state.pageError && document.activeElement === eventNode(kind, 'more');
+    state.request = null;
+    renderEventGroup(kind);
+    if (moveFocus) {
+      if (firstAdded) firstAdded.focus();
+      else if (state.cursor === null) eventNode(kind, 'title').focus();
+    }
+  }
+
+  function renderEventGroup(kind) {
+    const state = eventState[kind];
+    const list = eventNode(kind, 'list');
+    const hasEvents = list.childElementCount > 0;
+    const firstLoading = state.phase === 'loading';
+    const loadingMore = !firstLoading && Boolean(state.request);
+    const error = state.phase === 'error';
+    const empty = state.phase === 'ready' && !hasEvents && state.cursor === null;
+    list.hidden = !hasEvents;
+    eventNode(kind, 'skeleton').hidden = !firstLoading;
+    eventNode(kind, 'state').hidden = !error && !empty;
+    eventNode(kind, 'retry').hidden = !error;
+    eventNode(kind, 'status').textContent = firstLoading ? '正在加载…' : error ? '' :
+      loadingMore ? '正在加载更多…' : `共 ${countText(state.total)} 个 · 已显示 ${countText(state.seen.size)} 个`;
+    if (error || empty) {
+      eventNode(kind, 'state-title').textContent = error ? '事件加载失败' : `暂无${eventGroups[kind].label}`;
+      const copy = eventNode(kind, 'state-copy');
+      copy.textContent = error ? '请重试加载。' : eventGroups[kind].empty;
+      copy.hidden = !copy.textContent;
+    }
+    eventNode(kind, 'pagination').hidden = state.cursor === null;
+    eventNode(kind, 'page-error').hidden = !state.pageError;
+    eventNode(kind, 'more').setAttribute('aria-disabled', String(loadingMore));
+    eventNode(kind, 'more').textContent = loadingMore ? '正在加载…' : state.pageError ? '重试加载下一页' : '加载更多';
+  }
+
   form.addEventListener('submit', event => {
     event.preventDefault();
     applyFilters();
@@ -769,6 +990,13 @@
     startFeed();
   });
   $('load-more').addEventListener('click', () => loadPage(true));
+  for (const kind of Object.keys(eventGroups)) {
+    eventNode(kind, 'retry').addEventListener('click', () => {
+      $(`event-${kind}-title`).focus({ preventScroll: true });
+      startEventGroup(kind);
+    });
+    $(`event-${kind}-more`).addEventListener('click', () => loadEventPage(kind, true));
+  }
   for (const page of ['filters', 'topics', 'sources']) {
     $(`retry-${page}`).addEventListener('click', () => {
       if (page === 'filters') fields.q.focus({ preventScroll: true });

@@ -180,6 +180,9 @@ def check_http(base, *, opener=None, gateway=False):
 
     for path in ("/", "/index.html", "/app.js", "/styles.css"):
         require(request(path), f"Empty static resource: {path}")
+    # The entry ships with the gateway route that serves it.
+    require(b'id="events"' in request("/") and b"/api/events" in request("/app.js"),
+            "Web bundle lacks the events entry")
     for path in (*('/' + name for name in PRIVATE_PATHS), '/preview/', '/news_feed.py',
                  '/api/events?id=unknown'):
         request(path, 404)
@@ -199,13 +202,20 @@ def check_http(base, *, opener=None, gateway=False):
             and source["recent_runs"][0]["new_count"] == 1,
             "Partial collection did not retain its document and health status")
     if gateway:
-        for path in ("/api/items", "/api/sources"):
+        for path in ("/api/items", "/api/sources", "/api/events"):
             require(not request_http(opener, base, path, method="HEAD"), f"Unexpected HEAD body: {path}")
             request_http(opener, base, path, 405, method="POST")
-        request("/api/events", 404)
+        served = json.loads(request("/api/events"))["events"]
+        require(len(served) == 1 and served[0]["kind"] == "case", "Gateway did not serve the event list")
+        request("/api/unknown", 404)
         return
     events = json.loads(request("/api/events"))["events"]
     require(len(events) == 1 and events[0]["title"].startswith(CASE_NUMBER), "Expected one case timeline")
+    grouped = json.loads(request("/api/events?" + urlencode({"kind": "case"})))
+    require(grouped["total"] == 1 and grouped["events"][0]["id"] == events[0]["id"], "Inconsistent case group")
+    require(json.loads(request("/api/events?" + urlencode({"kind": "remedy"})))["total"] == 0,
+            "Unexpected product group")
+    request("/api/events?kind=same_day", 400)
     detail = json.loads(request("/api/events?" + urlencode({"id": events[0]["id"]})))
     require(detail["kind"] == "case" and detail["item_count"] == len(detail["items"]) == 2
             and {row["title"]: row["url"] for row in detail["items"]} == NOTICES,
@@ -305,6 +315,22 @@ def check_nginx(root, app, work, upstream):
                     process.wait(timeout=5)
 
 
+def check_markup(root):
+    # Every element the script looks up by id must exist in the page.
+    html = (root / "web/index.html").read_text(encoding="utf-8")
+    script = (root / "web/app.js").read_text(encoding="utf-8")
+    ids = set(re.findall(r'\bid="([^"]+)"', html))
+    missing = sorted(set(re.findall(r"\$\('([a-z0-9-]+)'\)", script)) - ids)
+    require(not missing, f"Script references unknown element ids: {missing}")
+    kinds = re.findall(r"^    (\w+): \{ label: '", script, re.MULTILINE)
+    parts = set(re.findall(r"eventNode\(kind, '([a-z0-9-]+)'\)", script))
+    parts.update(re.findall(r"event-\$\{kind\}-([a-z0-9-]+)`", script))
+    require(len(kinds) >= 2 and parts, "Event groups or element lookups were not recognised")
+    for kind in kinds:
+        for part in parts:
+            require(f"event-{kind}-{part}" in ids, f"Page lacks element id event-{kind}-{part}")
+
+
 def check_units(root):
     # Every shipped service keeps the mail instance out of reach and runs unprivileged.
     units = sorted((root / "deploy/news").glob("*.service"))
@@ -367,12 +393,13 @@ def main():
     try:
         if args.nginx:
             require(shutil.which("nginx") and shutil.which("openssl"), "--nginx requires nginx and openssl on PATH")
+        check_markup(ROOT)
         check_units(ROOT)
         check_release(ROOT, nginx=args.nginx)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"Website release check failed: {exc}", file=sys.stderr)
         return 1
-    scope = "unit isolation, offline package, migration, backfill, event index, HTTP, backup restore"
+    scope = "markup, unit isolation, offline package, migration, backfill, event index, HTTP, backup restore"
     print(f"Website release check passed ({scope}{', TLS gateway' if args.nginx else ''}).")
     return 0
 

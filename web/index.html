@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#fefefe">
-  <meta name="description" content="日和资讯档案：检索收录的资讯，按主题、来源和日期查阅。">
+  <meta name="description" content="日和资讯档案：检索收录的资讯，按主题、来源和日期查阅，并按案号查看事件进展。">
   <title>日和 · 全部资讯</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,6 +19,7 @@
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 5h5v5m0-5-8 8M6 8v11h11v-5"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   </svg>
 
   <header class="masthead frame">
@@ -27,6 +28,7 @@
       <a href="#all" data-section="all" aria-current="page">全部</a>
       <a href="#topics" data-section="topics">主题</a>
       <a href="#sources" data-section="sources">来源</a>
+      <a href="#events" data-section="events">事件</a>
       <a href="#opportunities" data-section="opportunities">机会</a>
     </nav>
     <span class="folio">资讯档案</span>
@@ -122,6 +124,53 @@
       <div class="skeleton compact" id="sources-skeleton" aria-hidden="true" hidden><div></div><div></div></div>
       <button class="button secondary-button section-retry" id="retry-sources" type="button" hidden>重试加载来源</button>
       <ul class="source-list" id="source-list" aria-label="资讯来源" hidden></ul>
+    </section>
+
+    <section class="page" id="events" aria-labelledby="events-title" hidden>
+      <div class="page-head"><h1 id="events-title" tabindex="-1">事件</h1></div>
+      <p class="section-note">事件只用可核验的案号、标题和原文链接归组，不做相似度推断，每轮采集后更新。展开一个事件，可按时间查看其中的全部文书。</p>
+
+      <section class="event-group" id="event-case" aria-labelledby="event-case-title">
+        <div class="results-head">
+          <div class="results-heading">
+            <h2 id="event-case-title" tabindex="-1">案号进展</h2>
+            <p class="result-status" id="event-case-status" role="status"></p>
+          </div>
+        </div>
+        <p class="section-note">同一发号机构的正式案号下，至少两份不同的官方文书；按最近进展排序。</p>
+        <div class="skeleton compact" id="event-case-skeleton" aria-hidden="true" hidden><div></div><div></div><div></div></div>
+        <div class="state-panel" id="event-case-state" hidden>
+          <h3 id="event-case-state-title"></h3>
+          <p id="event-case-state-copy"></p>
+          <button class="button secondary-button" id="event-case-retry" type="button" hidden>重试加载</button>
+        </div>
+        <ul class="event-list" id="event-case-list" aria-label="案号进展" hidden></ul>
+        <div class="pagination" id="event-case-pagination" hidden>
+          <p class="form-error" id="event-case-page-error" role="alert" hidden>未能加载下一页，已显示的事件不受影响。</p>
+          <button class="button secondary-button" id="event-case-more" type="button">加载更多</button>
+        </div>
+      </section>
+
+      <section class="event-group" id="event-remedy" aria-labelledby="event-remedy-title">
+        <div class="results-head">
+          <div class="results-heading">
+            <h2 id="event-remedy-title" tabindex="-1">产品与产地聚类</h2>
+            <p class="result-status" id="event-remedy-status" role="status"></p>
+          </div>
+        </div>
+        <p class="section-note">按公告标题里的产品和产地归类，不保证属于同一案件；反倾销和反补贴仍可能是两个案卷。</p>
+        <div class="skeleton compact" id="event-remedy-skeleton" aria-hidden="true" hidden><div></div><div></div><div></div></div>
+        <div class="state-panel" id="event-remedy-state" hidden>
+          <h3 id="event-remedy-state-title"></h3>
+          <p id="event-remedy-state-copy"></p>
+          <button class="button secondary-button" id="event-remedy-retry" type="button" hidden>重试加载</button>
+        </div>
+        <ul class="event-list" id="event-remedy-list" aria-label="产品与产地聚类" hidden></ul>
+        <div class="pagination" id="event-remedy-pagination" hidden>
+          <p class="form-error" id="event-remedy-page-error" role="alert" hidden>未能加载下一页，已显示的事件不受影响。</p>
+          <button class="button secondary-button" id="event-remedy-more" type="button">加载更多</button>
+        </div>
+      </section>
     </section>
 
     <section class="page" id="opportunities" aria-labelledby="opportunities-title" hidden>

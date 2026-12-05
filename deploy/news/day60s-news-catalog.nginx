@@ -39,7 +39,7 @@ server {
     location = /index.html { try_files $uri =404; }
     location = /app.js { try_files $uri =404; }
     location = /styles.css { try_files $uri =404; }
-    location ~ ^/api/(items|sources)$ {
+    location ~ ^/api/(items|sources|events)$ {
         if ($request_method !~ ^(GET|HEAD)$) { return 405; }
         access_log off;
         limit_req zone=day60s_news_api burst=24 nodelay;

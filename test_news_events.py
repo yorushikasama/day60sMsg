@@ -108,10 +108,58 @@ class EventIndexTest(unittest.TestCase):
         self.assertEqual(listing["total"], 1)
         event_id = listing["events"][0]["id"]
         self.assertEqual(event_id, events._event_id("case", ["authority-one", "AD0087"]))
-        self.assertEqual(listing["events"][0]["title"], "AD0087 · Notice of initiation")
+        self.assertEqual(listing["events"][0]["title"], "AD0087 · Provisional determination")
         members = self.detail(event_id)["items"]
         self.assertEqual([(r["id"], r["title"]) for r in members],
                          [("1", "Notice of initiation"), ("6", "Provisional determination")])
+
+    def test_headline_is_the_latest_and_most_descriptive_document(self):
+        def member(id_, title, day):
+            return {**item(id_, title, "A", day=day), "case_number": "AD0076"}
+
+        self.build([member(1, "Notice of Initiation", "2025-12-19"),
+                    member(2, "Older submission", "2026-10-05"),
+                    member(3, "Case Timeline", "2026-12-04"),
+                    member(4, "Statement of Essential Facts", "2026-12-04")])
+        event = self.listing()["events"][0]
+        self.assertEqual((event["title"], event["first_day"], event["last_day"], event["item_count"]),
+                         ("AD0076 · Statement of Essential Facts", "2025-12-19", "2026-12-04", 4))
+
+    def test_public_api_serves_only_case_and_remedy_groups(self):
+        title = "国务院关税税则委员会公布对部分进口商品加征关税"
+        self.build([
+            item(1, "关于启动反倾销调查的公告（案号：2026-01-A）", "A"),
+            item(2, "反倾销调查初裁公告，案号 2026-01-A", "B", day="2026-12-02"),
+            item(3, "Certain Paper Plates From the People's Republic of China: Final Results", "A", day="2026-12-03"),
+            item(4, "Certain Paper Plates From the People's Republic of China: Preliminary Determination", "A",
+                 day="2026-12-04"),
+            item(5, title, "A", day="2026-12-05"),
+            item(6, title, "B", day="2026-12-05"),
+        ])
+        self.assertEqual(self.listing()["total"], 3)
+        hidden = self.detail(self.listing()["events"][0]["id"])
+        self.assertEqual(hidden["kind"], "same_day")
+        with closing(news.reader(self.db)) as conn:
+            public = news.event_response(conn, REGISTRY, {})
+            self.assertEqual(public["total"], 2)
+            self.assertEqual([(row["kind"], row["title"]) for row in public["events"]], [
+                ("remedy", "Certain Paper Plates From the People's Republic of China: Preliminary Determination"),
+                ("case", "反倾销调查初裁公告，案号 2026-01-A")])
+            self.assertEqual(news.event_response(conn, REGISTRY, {"kind": "case"})["total"], 1)
+            self.assertEqual(news.event_response(conn, REGISTRY, {"kind": "remedy"})["total"], 1)
+            self.assertEqual(news.event_response(conn, REGISTRY,
+                                                 {"id": public["events"][1]["id"]})["item_count"], 2)
+            self.assertIsNone(news.event_response(conn, REGISTRY, {"id": hidden["id"]}))
+            for query in ({"kind": "same_day"}, {"kind": "bogus"}):
+                with self.assertRaises(ValueError):
+                    news.event_response(conn, REGISTRY, query)
+        request = self.request_events()
+        self.assertEqual([row["kind"] for row in request(kind="remedy")["events"]], ["remedy"])
+        for query, code in (({"kind": "same_day"}, 400), ({"id": hidden["id"]}, 404)):
+            with self.assertRaises(HTTPError) as caught:
+                request(**query)
+            with caught.exception as error:
+                self.assertEqual(error.code, code)
 
     def test_rebuild_uses_current_link_policy_and_canonical_urls(self):
         rows = [item(1, "Initiation (Case No. AD0087)", url="https://example.org/notice?ref=old"),
@@ -286,6 +334,8 @@ class EventIndexTest(unittest.TestCase):
         self.assertEqual(listing["total"], 1)
         event = self.detail(listing["events"][0]["id"])
         self.assertEqual(event["kind"], "remedy")
+        self.assertEqual(event["title"],
+                         "Certain Paper Plates from the People's Republic of China: Preliminary Determination")
         self.assertEqual({row["id"] for row in event["items"]}, {"1", "2"})
         self.assertEqual(events.subject_of("Certain Paper Plates From China: Final Results"),
                          ("paper plates", "china"))

@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parent
 PAGE_SIZE = 30
 STATUSES = {"ok", "empty", "partial", "failed", "standby", "cooldown"}
 ERROR_KINDS = {"timeout", "http", "rate_limited", "network", "parse", "limit", "other"}
+# Same-day headline pairs stay in the index but are not served to the public site.
+PUBLIC_EVENT_KINDS = ("case", "remedy")
 RECENT_RUN_LIMIT = 5
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -422,15 +424,18 @@ def event_response(conn, registry, filters):
     """Serve the optional event index. Unknown ids return None (a 404)."""
     if news_events is None:
         raise ValueError("Event index unavailable")
-    allowed = {"id", "cursor"}
+    allowed = {"id", "cursor", "kind"}
     if any(key not in allowed for key in filters):
         raise ValueError("Invalid query parameters")
     event_id = filters.get("id", "").strip()
+    kind = filters.get("kind", "").strip()
+    if kind and kind not in PUBLIC_EVENT_KINDS:
+        raise ValueError("Invalid query parameters")
     if not news_events.index_is_current(conn, registry):
         return None if event_id else {"events": [], "total": 0, "next_cursor": None}
     if event_id:
         event = news_events.get_event(conn, event_id)
-        if event is None:
+        if event is None or event["kind"] not in PUBLIC_EVENT_KINDS:
             return None
         items = []
         for row in event.pop("items"):
@@ -447,13 +452,14 @@ def event_response(conn, registry, filters):
     existing = conn.execute("SELECT count(*) FROM events").fetchone()[0]
     if not existing:
         return {"events": [], "total": 0, "next_cursor": None}
-    return news_events.list_events(conn, cursor=filters.get("cursor", "").strip())
+    return news_events.list_events(conn, cursor=filters.get("cursor", "").strip(),
+                                   kinds=(kind,) if kind else PUBLIC_EVENT_KINDS)
 
 
 def parse_filters(query):
     values = parse_qs(query, max_num_fields=8, keep_blank_values=True, errors="strict")
     allowed = {"q": 160, "source": 120, "topic": 120, "start": 10, "end": 10,
-               "cursor": 256, "sort": 9, "since": 40, "id": 64}
+               "cursor": 256, "sort": 9, "since": 40, "id": 64, "kind": 12}
     if any(key not in allowed or len(row) != 1 or len(row[0]) > allowed[key] for key, row in values.items()):
         raise ValueError("Invalid query parameters")
     return {key: row[0] for key, row in values.items()}
