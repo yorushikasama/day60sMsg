@@ -51,6 +51,10 @@ sources:
   - [美国贸易代表办公室·联邦公报, rss, 'https://www.federalregister.gov/api/v1/documents.rss?conditions%5Bagencies%5D%5B%5D=trade-representative-office-of-united-states', 国际, 跨境贸易规则, [www.federalregister.gov]]
   - [欧盟贸易总司·新闻, rss, 'https://policy.trade.ec.europa.eu/node/2/rss_en', 国际, 跨境贸易规则, [policy.trade.ec.europa.eu, ec.europa.eu, ted.europa.eu]]
   - [英国贸易救济局, rss, 'https://www.gov.uk/government/organisations/trade-remedies-authority.atom', 国际, 贸易救济, [www.gov.uk]]
+  - [英国贸易救济局·案件文书, uk_trade_files, 'https://public-file.trade-remedies.service.gov.uk/', 国际, 贸易救济, [public-file.trade-remedies.service.gov.uk]]
+  - [欧盟委员会·在审贸易救济案件, eu_trade_cases, 'https://tron.trade.ec.europa.eu/investigations/api/eucase/list/ongoing', 国际, 贸易救济, [tron.trade.ec.europa.eu]]
+  - [欧盟委员会·贸易救济公报, eu_trade_documents, 'https://tron.trade.ec.europa.eu/investigations/api/eucase/list/ongoing', 国际, 贸易救济, [eur-lex.europa.eu]]
+  - [商务部·贸易救济公告, mofcom_trade_notices, 'https://www.mofcom.gov.cn/zcfb/blgg/gg/index.html', 国内, 贸易救济, [www.mofcom.gov.cn]]
   - [美国国际贸易管理局·联邦公报, rss, 'https://www.federalregister.gov/api/v1/documents.rss?conditions%5Bagencies%5D%5B%5D=international-trade-administration', 国际, 贸易救济, [www.federalregister.gov]]
   - [WTO·官方新闻, rss, 'https://www.wto.org/library/rss/latest_news_e.xml', 国际, 跨境贸易规则, [www.wto.org]]
   - [Shopify·更新日志, rss, 'https://shopify.dev/changelog/feed.xml', 国际, 电商平台规则, [shopify.dev]]
@@ -66,6 +70,10 @@ sources:
   - [CnEVPost·新能源汽车, rss, 'https://cnevpost.com/feed/', 国内, 新能源汽车, [cnevpost.com]]
   - [RCEP·官方新闻, rss, 'https://rcepsec.org/feed/', 国际, 跨境贸易规则, [rcepsec.org]]
 options:
+  英国贸易救济局·案件文书: {case_authority: uk-tra}
+  欧盟委员会·在审贸易救济案件: {case_authority: eu-commission}
+  # AS689: Chinese battery electric vehicles, no longer in the ongoing index.
+  欧盟委员会·贸易救济公报: {case_authority: eu-commission, archive_case_ids: [2684]}
   国家统计局·最新发布: {max_bytes: 6291456, read_deadline: 45}
   Shopify·更新日志: {max_bytes: 4194304, read_deadline: 30}
   AI·Anthropic: {query: Anthropic}

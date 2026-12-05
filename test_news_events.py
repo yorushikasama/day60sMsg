@@ -1,9 +1,14 @@
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, build_opener
 
 import news_events as events
 import news_feed as news
@@ -13,6 +18,8 @@ SOURCES = {"A": ("贸易救济", {"example.org"}), "B": ("贸易救济", {"examp
            "C": ("货币政策", {"example.org"}), "D": ("自动驾驶", {"example.org"})}
 REGISTRY = {key: {"name": key, "type": "rss", "topic": topic, "hosts": hosts}
             for key, (topic, hosts) in SOURCES.items()}
+REGISTRY["A"]["case_authority"] = REGISTRY["B"]["case_authority"] = "authority-one"
+REGISTRY["C"].update(case_authority="authority-two", topic="贸易救济")
 
 
 def item(id_, title, key="A", day="2026-11-30", url=None, precision="day", first_seen=None, kind="original"):
@@ -32,18 +39,18 @@ class EventIndexTest(unittest.TestCase):
         with closing(news.writer(self.db)):
             pass
 
-    def build(self, rows):
+    def build(self, rows, registry=REGISTRY):
         with closing(news.writer(self.db)) as conn, conn:
             for row in rows:
                 conn.execute("""INSERT OR IGNORE INTO items
-                    (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind,case_number)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (row["id"], row["title"], row["source_key"], row.get("source") or row["source_key"],
                      row["published"],
                      row["date_precision"], row["first_seen"], row["first_seen"],
                      row["published"] or row["first_seen"], (row["published"] or row["first_seen"])[:10],
-                     row["url"], row["link_kind"]))
-            return events.rebuild(conn, REGISTRY)
+                     row["url"], row["link_kind"], row.get("case_number")))
+            return events.rebuild(conn, registry, public_link=news.public_link)
 
     def listing(self, **kwargs):
         with closing(news.reader(self.db)) as conn:
@@ -53,12 +60,28 @@ class EventIndexTest(unittest.TestCase):
         with closing(news.reader(self.db)) as conn:
             return events.get_event(conn, event_id)
 
+    def request_events(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), news.handler_for(self.db, REGISTRY, Path("web")))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        opener = build_opener(ProxyHandler({}))
+
+        def request(**query):
+            url = f"http://127.0.0.1:{server.server_port}/api/events?{urlencode(query)}"
+            with opener.open(url, timeout=5) as response:
+                return json.load(response)
+
+        return request
+
     def test_explicit_case_numbers_namespaced_and_staged(self):
         self.build([
             item(1, "关于启动反倾销调查的公告（案号：2026-01-A）", "A"),
             item(2, "反倾销调查初裁公告，案号 2026-01-A", "B", day="2026-12-02"),
             item(3, "关于启动反倾销调查的公告（案号：2026-01-B）", "A", day="2026-12-01"),
-            item(4, "反倾销调查初裁公告，案号 2026-01-A", "C", day="2026-12-02"),
+            item(4, "另一主管机构公布初裁，案号 2026-01-A", "C", day="2026-12-02"),
         ])
         listing = self.listing()
         self.assertEqual(listing["total"], 1)
@@ -67,6 +90,65 @@ class EventIndexTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in event["items"]], ["1", "2"])
         self.assertEqual(events.stage_of(event["items"][0]["title"]), "立案")
         self.assertEqual(events.stage_of(event["items"][1]["title"]), "初裁")
+
+    def test_case_needs_two_distinct_official_documents(self):
+        def member(id_, key, title, **kwargs):
+            return {**item(id_, title, key, **kwargs), "case_number": "ad0087"}
+
+        shared = "https://example.org/first"
+        rows = [member(1, "A", "Notice of initiation", url=shared),
+                member(2, "B", "Duplicate notice", url=shared),
+                member(3, "A", "Aggregation only", kind="aggregator"),
+                member(4, "C", "Different issuing authority"),
+                member(5, "B", "Inconsistent identifier (Case No. AD0088)")]
+        self.build(rows)
+        self.assertEqual(self.listing()["total"], 0)
+        self.build(rows + [member(6, "B", "Provisional determination", day="2026-12-01")])
+        listing = self.listing()
+        self.assertEqual(listing["total"], 1)
+        event_id = listing["events"][0]["id"]
+        self.assertEqual(event_id, events._event_id("case", ["authority-one", "AD0087"]))
+        self.assertEqual(listing["events"][0]["title"], "AD0087 · Notice of initiation")
+        members = self.detail(event_id)["items"]
+        self.assertEqual([(r["id"], r["title"]) for r in members],
+                         [("1", "Notice of initiation"), ("6", "Provisional determination")])
+
+    def test_rebuild_uses_current_link_policy_and_canonical_urls(self):
+        rows = [item(1, "Initiation (Case No. AD0087)", url="https://example.org/notice?ref=old"),
+                item(2, "Reposted (Case No. AD0087)", url="https://example.org/notice?ref=new"),
+                item(3, "Invalid (Case No. AD0087)", url="https://offsite.example/notice")]
+        self.build(rows)
+        self.assertEqual(self.listing()["total"], 0)
+        self.build([item(4, "Determination (Case No. AD0087)", "B")])
+        event = self.listing()["events"][0]
+        self.assertEqual(event["item_count"], 2)
+        registry = {**REGISTRY, "B": {**REGISTRY["B"], "hosts": set()}}
+        with closing(news.reader(self.db)) as conn:
+            self.assertEqual(news.event_response(conn, REGISTRY, {})["total"], 1)
+            self.assertEqual(news.event_response(conn, registry, {}),
+                             {"events": [], "total": 0, "next_cursor": None})
+            self.assertIsNone(news.event_response(conn, registry, {"id": event["id"]}))
+            self.assertEqual(news.list_items(conn, registry, {})["total"], 4)
+        self.build([], registry)
+        self.assertEqual(self.listing()["total"], 0)
+        with closing(news.reader(self.db)) as conn:
+            self.assertTrue(events.index_is_current(conn, registry))
+            self.assertEqual(conn.execute("SELECT count(*) FROM items").fetchone()[0], 4)
+
+    def test_eu_translations_are_one_document_per_case(self):
+        registry = news.load_registry(news.ROOT / "news_sources.yaml")
+        key = next(name for name, source in registry.items() if source["type"] == "eu_trade_documents")
+
+        def publication(id_, lang, number):
+            return {**item(id_, f"Notice {id_}", key, url=(
+                f"https://eur-lex.europa.eu/legal-content/{lang}/TXT/?uri=OJ:{number}")),
+                "case_number": "AS689"}
+
+        translations = [publication(1, "EN", "C_202300160"), publication(2, "FR", "C_202300160")]
+        self.build(translations, registry)
+        self.assertEqual(self.listing()["total"], 0)
+        self.build(translations + [publication(3, "EN", "L_202402754")], registry)
+        self.assertEqual(self.listing()["events"][0]["item_count"], 2)
 
     def test_bond_tenors_and_daily_duplicates_do_not_merge(self):
         self.build([
@@ -119,14 +201,18 @@ class EventIndexTest(unittest.TestCase):
         # One wire story syndicated to many local sites: same title, same day,
         # many "sources", but every link is an aggregator pointer.
         title = "Anthropic begins trading in the biggest IPO on record"
-        rows = [item(index, title, "A" if index % 2 else "B",
-                     url=f"https://news.google.com/rss/articles/CBM{index}", kind="aggregator")
+        registry = {**REGISTRY, "G": {"type": "gnews", "topic": "贸易救济", "hosts": {"news.google.com"}}}
+        rows = [{**item(index, title, "G", url=f"https://news.google.com/rss/articles/CBM{index}",
+                        kind="aggregator"), "source": f"Outlet {index}"}
                 for index in range(1, 6)]
-        self.build(rows)
+        self.assertTrue(all(news.public_link(row["url"], registry["G"]) for row in rows))
+        originals = [item(9, title, "A", url="https://example.org/a.html"),
+                     item(10, title, "B", url="https://example.org/b.html")]
+        self.build(rows, registry)
         self.assertEqual(self.listing()["total"], 0)
-        # Add two real original documents and it becomes an event.
-        self.build(rows + [item(9, title, "A", url="https://example.org/a.html"),
-                           item(10, title, "B", url="https://example.org/b.html")])
+        self.build(originals[:1], registry)
+        self.assertEqual(self.listing()["total"], 0)
+        self.build(originals[1:], registry)
         self.assertEqual(self.listing()["total"], 1)
 
     def test_ids_are_stable_and_rebuild_is_atomic(self):
@@ -141,7 +227,7 @@ class EventIndexTest(unittest.TestCase):
         with closing(news.writer(self.db)) as conn:
             conn.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'x'); END")
             with self.assertRaises(sqlite3.DatabaseError):
-                events.rebuild(conn, REGISTRY)
+                events.rebuild(conn, REGISTRY, public_link=news.public_link)
         self.assertEqual(self.listing()["events"][0]["id"], first)
 
     def test_missing_publication_day_is_not_used_for_same_day_rule(self):
@@ -158,35 +244,32 @@ class EventIndexTest(unittest.TestCase):
             rows.append(item(index * 2 + 1, f"贸易救济案件初裁公告（案号：TR-2026-{index:03d}）", "B",
                              day=f"2026-11-{index % 28 + 1:02d}"))
         self.build(rows)
-        page = self.listing(limit=20)
+        request = self.request_events()
+        page = request()
         self.assertEqual(page["total"], 25)
         self.assertEqual(len(page["events"]), 20)
-        tail = self.listing(limit=20, cursor=page["next_cursor"])
+        tail = request(cursor=page["next_cursor"])
+        self.assertEqual(tail["total"], 25)
         self.assertEqual(len(tail["events"]), 5)
         self.assertIsNone(tail["next_cursor"])
-        self.assertIsNone(self.detail("case-missing"))
-        with self.assertRaises(ValueError):
-            self.listing(cursor="broken")
+        ids = [event["id"] for event in page["events"] + tail["events"]]
+        self.assertEqual(len(set(ids)), 25)
+        detail = request(id=ids[0])
+        self.assertEqual(detail["item_count"], 2)
+        self.assertEqual([row["stage"] for row in detail["items"]], ["立案", "初裁"])
+        self.assertTrue(all(row["url"].startswith("https://example.org/") for row in detail["items"]))
+        with self.assertRaises(HTTPError) as caught:
+            request(cursor="broken")
+        with caught.exception as error:
+            self.assertEqual(error.code, 400)
 
     def test_api_is_empty_not_an_error_before_index_exists(self):
-        import threading
-        from contextlib import closing
-        from http.server import ThreadingHTTPServer
-        from urllib.error import HTTPError
-        from urllib.request import urlopen
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), news.handler_for(self.db, REGISTRY, Path("web")))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        port = server.server_address[1]
-        with urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as response:
-            self.assertEqual(response.status, 200)
-            self.assertEqual(json.load(response), {"events": [], "total": 0, "next_cursor": None})
+        request = self.request_events()
+        self.assertEqual(request(), {"events": [], "total": 0, "next_cursor": None})
         with self.assertRaises(HTTPError) as caught:
-            urlopen(f"http://127.0.0.1:{port}/api/events?id=case-missing", timeout=5)
-        self.assertEqual(caught.exception.code, 404)
-        caught.exception.close()
+            request(id="case-missing")
+        with caught.exception as error:
+            self.assertEqual(error.code, 404)
 
     def test_trade_remedy_product_and_origin_only_in_case_topics(self):
         self.build([

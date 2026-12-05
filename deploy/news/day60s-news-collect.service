@@ -1,0 +1,20 @@
+[Unit]
+Description=Collect public sources for the independent news catalog
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=day60s-news
+Group=day60s-news
+WorkingDirectory=/opt/day60s-news/app
+ExecStart=/opt/day60s-news/venv/bin/python -B -u /opt/day60s-news/app/news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 collect
+TimeoutStartSec=240s
+StateDirectory=day60s-news
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/day60sMsg

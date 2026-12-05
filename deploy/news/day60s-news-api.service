@@ -1,0 +1,22 @@
+[Unit]
+Description=Day60s independent news catalog API
+After=network.target
+
+[Service]
+User=day60s-news
+Group=day60s-news
+WorkingDirectory=/opt/day60s-news/app
+ExecStart=/opt/day60s-news/venv/bin/python -B -u /opt/day60s-news/app/news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 serve --port 18766
+Restart=on-failure
+RestartSec=3s
+StateDirectory=day60s-news
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/day60sMsg
+
+[Install]
+WantedBy=multi-user.target

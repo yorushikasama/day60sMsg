@@ -1,15 +1,15 @@
 """Conservative derived event index. Public titles and dates only, no model calls.
 
-Two rules are accepted, both intentionally narrow:
+Three rules are accepted, all intentionally narrow:
 
-* an explicitly labelled case number in an official title, namespaced by the
-  publishing source, so unrelated bodies cannot collide;
-* an identical, distinctive title on the same publication day, in the same
-  topic, reported by at least two different sources.
+* a formal case number from a configured issuing authority, with two distinct
+  official documents (a case summary does not count as a document);
+* a trade-remedy subject explicitly naming both the product and origin;
+* an identical, distinctive title on the same publication day and topic, with
+  distinct original links from at least two publishers.
 
-Everything else stays ungrouped. Similar titles, aggregation links and
-transitive bridges never merge, and an event needs at least two distinct
-original links to become visible.
+Similar titles and transitive bridges never merge. A subject or a set of
+matching headlines is not proof of the same formal case or independent reporting.
 """
 
 import base64
@@ -20,6 +20,8 @@ import json
 import re
 import sqlite3
 import unicodedata
+
+from trade_eu_documents import journal_number
 
 
 SCHEMA = """
@@ -38,6 +40,10 @@ CREATE TABLE IF NOT EXISTS event_items (
     item_id TEXT NOT NULL,
     position INTEGER NOT NULL,
     PRIMARY KEY (event_id, item_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS event_index_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS events_activity ON events(last_activity DESC, id DESC);
 CREATE INDEX IF NOT EXISTS event_items_members ON event_items(item_id);
@@ -91,6 +97,16 @@ def case_number(value):
     # A closing bracket means the label ended before it, not inside the number.
     number = re.split(r"[)）]", number, maxsplit=1)[0].strip("-_/.")
     return number if len(number) >= 3 else None
+
+
+def normalize_case_number(value):
+    """Normalize a formal identifier without collapsing distinct numbering schemes."""
+    if not isinstance(value, str):
+        return None
+    value = unicodedata.normalize("NFKC", value).strip().upper().replace("–", "-").replace("—", "-")
+    if re.fullmatch(r"(?=[A-Z0-9./-]{3,40}$)(?=.*[0-9])[A-Z0-9]+(?:[./-][A-Z0-9]+)*", value):
+        return value
+    return None
 
 
 def publisher_of(row):
@@ -147,7 +163,7 @@ def _published_day(row):
 
 def _load(conn):
     return conn.execute("""SELECT id,title,source_key,source,published,date_precision,
-        first_seen,url,link_kind FROM items ORDER BY published IS NULL, published, first_seen, id""").fetchall()
+        first_seen,url,link_kind,case_number FROM items ORDER BY published IS NULL, published, first_seen, id""").fetchall()
 
 def _link_key(url, kind):
     return url if kind in {"original", "aggregator"} and url else ""
@@ -155,16 +171,19 @@ def _link_key(url, kind):
 
 def _groups(rows):
     """Yield (event_id, kind, key_title, topic, members) with conservative rules."""
-    # 1) Explicit case numbers. Same topic plus the same labelled number is the
-    #    case, so different publishers can share one timeline; unrelated bodies
-    #    in other topics keep separate keys.
     cases = defaultdict(list)
     for row in rows:
-        number = case_number(row["title"])
-        if number:
-            cases[(row["topic"], number)].append(row)
-    for (topic, number), members in sorted(cases.items()):
-        yield _event_id("case", [topic, number]), "case", number, topic, members
+        authority = row.get("case_authority")
+        if not authority or row["link_kind"] != "original" or row.get("case_record"):
+            continue
+        labelled = normalize_case_number(case_number(row["title"]))
+        number = normalize_case_number(row["case_number"])
+        if number and labelled and number != labelled:
+            continue
+        if number or labelled:
+            cases[(authority, number or labelled)].append(row)
+    for (authority, number), members in sorted(cases.items()):
+        yield _event_id("case", [authority, number]), "case", number, members[0]["topic"], members
 
     # 1b) Trade-remedy notices in a relief-rules topic that name product and origin.
     #     Product and country are stated facts, not a similarity guess.
@@ -200,19 +219,15 @@ def _groups(rows):
         yield _event_id("day", [topic, day, key]), "same_day", key, topic, members
 
 
-def _prepare(members):
-    """Drop duplicate documents and keep a deterministic order.
-
-    A document is identified by its link, so the same notice ingested twice
-    counts once. Distinct notices from one official body (an antidumping and a
-    countervailing filing on the same day) stay separate: they are different
-    documents in the same proceeding, which is exactly the timeline worth
-    showing.
-    """
+def _prepare(members, *, kind=None):
+    """Drop duplicate documents and keep a deterministic order."""
     seen, kept = set(), []
     for row in members:
         token = _link_key(row["url"], row["link_kind"])
-        # Two notices without a usable link are not proof of two reports.
+        if kind == "case" and token and row["link_kind"] == "original":
+            # Translations and formats of the same EU journal entry are one legal act.
+            if number := journal_number(token):
+                token = ("eu-journal", number)
         if not token or token in seen:
             continue
         seen.add(token)
@@ -225,20 +240,46 @@ def _row_factory(cursor, row):
     return sqlite3.Row(cursor, row)
 
 
-def rebuild(conn, registry):
-    """Rebuild the derived index atomically. Raises nothing on a clean rebuild."""
+def _policy_digest(registry):
+    rules = sorted((key, source.get("type"), source.get("topic"),
+                    source.get("case_authority"), sorted(source.get("hosts", ())))
+                   for key, source in registry.items())
+    # Bump the version when the indexing or link rules change.
+    return hashlib.sha256(json.dumps([1, rules], separators=(",", ":")).encode()).hexdigest()
+
+
+def index_is_current(conn, registry):
+    table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_index_state'").fetchone()
+    if table is None:
+        return False
+    row = conn.execute("SELECT value FROM event_index_state WHERE key='policy'").fetchone()
+    return row is not None and row[0] == _policy_digest(registry)
+
+
+def rebuild(conn, registry, *, public_link):
+    """Atomically rebuild the derived index using the current link policy."""
     conn.row_factory = _row_factory
     conn.executescript(SCHEMA)
-    rows = [{**dict(row), "topic": registry.get(row["source_key"], {}).get("topic", "")} for row in _load(conn)]
-    rows = [row for row in rows if row["topic"]]
+    rows = []
+    for row in _load(conn):
+        source = registry.get(row["source_key"], {})
+        if not source.get("topic"):
+            continue
+        url = public_link(row["url"], source)
+        if url:
+            rows.append({**dict(row), "url": url, "topic": source["topic"],
+                         "case_authority": source.get("case_authority"),
+                         "case_record": source.get("type") == "eu_trade_cases"})
     prepared = []
     for event_id, kind, title, topic, members in _groups(rows):
-        kept = _prepare(members)
+        kept = _prepare(members, kind=kind)
         if len(kept) < 2:
             continue
         days = [row["published"][:10] for row in kept if row["published"]]
         activity = max((row["published"] or row["first_seen"]) for row in kept)
         headline = min((row["title"] for row in kept), key=lambda value: (len(value), value))
+        if kind == "case" and normalize_case_number(case_number(headline)) != title:
+            headline = f"{title} · {headline}"
         prepared.append((event_id, kind, headline, topic,
                          min(days) if days else kept[0]["first_seen"][:10],
                          max(days) if days else kept[-1]["first_seen"][:10],
@@ -253,6 +294,7 @@ def rebuild(conn, registry):
                 (event_id, kind, headline, topic, first_day, last_day, activity, count))
             conn.executemany("INSERT OR REPLACE INTO event_items (event_id,item_id,position) VALUES (?,?,?)",
                              [(event_id, row["id"], index) for index, row in enumerate(kept)])
+        conn.execute("INSERT OR REPLACE INTO event_index_state VALUES ('policy', ?)", (_policy_digest(registry),))
     return {"events": len(prepared), "items": sum(count for *_, count, _ in prepared)}
 
 

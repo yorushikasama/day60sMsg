@@ -4,7 +4,7 @@ import argparse
 import base64
 from collections import Counter
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,6 +16,9 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 import yaml
 
 import sources
+import trade_eu_documents
+import trade_notices
+import trade_uk
 import trial_fetch
 
 try:
@@ -26,8 +29,8 @@ except ImportError:  # The event index is optional for the mail-adjacent tooling
 
 ROOT = Path(__file__).resolve().parent
 PAGE_SIZE = 30
-STATUSES = {"ok", "empty", "failed", "standby"}
-ERROR_KINDS = {"timeout", "http", "network", "parse", "limit", "other"}
+STATUSES = {"ok", "empty", "partial", "failed", "standby", "cooldown"}
+ERROR_KINDS = {"timeout", "http", "rate_limited", "network", "parse", "limit", "other"}
 RECENT_RUN_LIMIT = 5
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -38,6 +41,9 @@ DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_runs (
     key TEXT PRIMARY KEY, status TEXT NOT NULL, observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_cooldowns (
+    key TEXT PRIMARY KEY, retry_until TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS source_run_history (
     key TEXT NOT NULL,
@@ -62,7 +68,8 @@ CREATE TABLE IF NOT EXISTS items (
     sort_at TEXT NOT NULL,
     display_day TEXT NOT NULL,
     url TEXT,
-    link_kind TEXT NOT NULL
+    link_kind TEXT NOT NULL,
+    case_number TEXT
 );
 CREATE INDEX IF NOT EXISTS items_order ON items(sort_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS items_source ON items(source_key);
@@ -78,25 +85,74 @@ def load_registry(path):
         if name in registry or parts.scheme != "https" or not parts.hostname or parts.username is not None:
             raise ValueError("Invalid public source registry")
         extras = data.get("options", {}).get(name, {})
+        authority = extras.get("case_authority")
+        if authority is not None and (not isinstance(authority, str) or
+                                      not re.fullmatch(r"[a-z][a-z0-9-]{1,39}", authority)):
+            raise ValueError("Invalid case authority")
         registry[name] = {"name": name, "type": kind, "url": url, "section": section,
                           "topic": topic, "hosts": frozenset(hosts),
-                          **{key: extras[key] for key in ("query", "max_bytes", "read_deadline") if key in extras}}
+                          **{key: extras[key] for key in ("query", "max_bytes", "read_deadline", "case_authority",
+                                                         "archive_case_ids") if key in extras}}
     return registry
 
 
-def capture_config(registry):
+def capture_config(registry, *, revisit_ids=()):
     # Extra RSS sources use the bounded downloader and preserve date-only precision.
     feeds = [{k: v for k, v in source.items() if k != "hosts"} for source in registry.values()]
+    for source in feeds:
+        if source["type"] == "eu_trade_documents":
+            source["revisit_ids"] = revisit_ids
     return {"trial": {"fetch": {"timeout": 8, "retries": 0}, "sources_extra": feeds}}
+
+
+def website_retry_until(conn):
+    row = conn.execute("SELECT retry_until FROM source_cooldowns WHERE key='60s'").fetchone()
+    return datetime.fromisoformat(row[0]) if row else None
+
+
+def record_website_retry(conn, snapshot):
+    # Only live collection calls this; historical snapshots cannot schedule a pause.
+    for row in snapshot["sources"]:
+        if row["name"] not in trial_fetch._PAIR_60S or row.get("error_kind") != "rate_limited":
+            continue
+        if deadline := timestamp(row.get("retry_until")):
+            conn.execute("""INSERT INTO source_cooldowns VALUES ('60s', ?)
+                ON CONFLICT(key) DO UPDATE SET retry_until=max(source_cooldowns.retry_until, excluded.retry_until)""",
+                (deadline,))
+
+
+def recent_eu_case_ids(conn, registry, now):
+    keys = [key for key, source in registry.items() if source["type"] == "eu_trade_cases"]
+    if not keys:
+        return ()
+    params = ",".join("?" for _ in keys)
+    rows = conn.execute(f"""SELECT url FROM items
+        WHERE source_key IN ({params}) AND last_seen >= ? AND last_seen <= ?
+              AND link_kind='original'""",
+        [*keys, timestamp((now - timedelta(days=30)).isoformat()), timestamp(now.isoformat())])
+    return tuple(sorted({case_id for (url,) in rows if (case_id := trade_notices.eu_case_id(url)) is not None}))
 
 
 def writer(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(SCHEMA)
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+        if not _has_case_number(conn):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not _has_case_number(conn):
+                    conn.execute("ALTER TABLE items ADD COLUMN case_number TEXT")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _has_case_number(conn):
+    return any(row[1] == "case_number" for row in conn.execute("PRAGMA table_info(items)"))
 
 
 def reader(path):
@@ -128,6 +184,14 @@ def public_link(value, source):
     parts = urlsplit(value)
     if parts.hostname not in source["hosts"] or parts.port not in (None, 443 if parts.scheme == "https" else 80):
         return None
+    if source["type"] == "uk_trade_files":
+        return trade_uk.submission_url(value)
+    if source["type"] == "eu_trade_cases":
+        return trade_notices.sanitize_eu_url(value) or None
+    if source["type"] == "eu_trade_documents":
+        return trade_eu_documents.sanitize_document_url(value)
+    if source["type"] == "mofcom_trade_notices":
+        return trade_notices.sanitize_mofcom_url(value) or None
     if source["type"] == "gnews" and not parts.path.startswith(("/rss/articles/", "/articles/", "/read/")):
         return None
     # No query strings, fragments, account URLs, or URL credentials are exported.
@@ -166,12 +230,14 @@ def ingest(conn, registry, snapshot, *, record_history=True):
         if published and published > observed:
             published = None
         precision = ("day" if row.get("published_precision") == "day" else "time") if published else "unknown"
+        formal_number = (news_events.normalize_case_number(row.get("case_number"))
+                         if news_events and source.get("case_authority") and kind == "original" else None)
         order = published or seen
         created = conn.execute("""INSERT OR IGNORE INTO items
-            (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind,case_number)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (stable_id, title, key, publisher or key, published, precision, seen, observed, order,
-             order[:10], url, kind)).rowcount
+             order[:10], url, kind, formal_number)).rowcount
         if created:
             report["new"] += 1
             additions[key] += 1
@@ -190,9 +256,11 @@ def ingest(conn, registry, snapshot, *, record_history=True):
             kind = ("aggregator" if source["type"] in {"60s", "gnews"} else "original") if url else "missing"
             order = published or seen
             conn.execute("""UPDATE items SET title=?,source=?,published=?,date_precision=?,first_seen=?,
-                last_seen=?,sort_at=?,display_day=?,url=?,link_kind=? WHERE id=?""",
+                last_seen=?,sort_at=?,display_day=?,url=?,link_kind=?,
+                case_number=COALESCE(?, case_number) WHERE id=?""",
                 (title if current else old_title, (publisher or key) if current else old_source,
-                 published, precision, seen, max(old_last, observed), order, order[:10], url, kind, stable_id))
+                 published, precision, seen, max(old_last, observed), order, order[:10], url, kind,
+                 formal_number if current else None, stable_id))
         if not url:
             report["without_link"] += 1
     for key, row in diagnostics.items():
@@ -205,7 +273,7 @@ def ingest(conn, registry, snapshot, *, record_history=True):
             conn.execute("""INSERT OR IGNORE INTO source_run_history
                 (key,observed_at,status,count,new_count,error_kind,elapsed_ms) VALUES (?,?,?,?,?,?,?)""",
                 (key, observed, status, metric(row.get("count")), additions[key],
-                 error if status == "failed" and isinstance(error, str) and error in ERROR_KINDS else None,
+                 error if status in {"failed", "partial"} and isinstance(error, str) and error in ERROR_KINDS else None,
                  metric(row.get("elapsed_ms"))))
     return report
 
@@ -270,8 +338,9 @@ def list_items(conn, registry, filters, limit=PAGE_SIZE):
     where = [f"source_key IN ({','.join('?' for _ in keys)})", "seq <= ?"]
     args = [*keys, ceiling]
     if q:
-        where.append("(instr(casefold(title), ?) > 0 OR instr(casefold(source), ?) > 0)")
-        args.extend((q.casefold(), q.casefold()))
+        where.append("(instr(casefold(title), ?) > 0 OR instr(casefold(source), ?) > 0 "
+                     "OR instr(lower(case_number), ?) > 0)")
+        args.extend((q.casefold(),) * 3)
     if start:
         where.append(f"{day_column} >= ?")
         args.append(start)
@@ -287,16 +356,20 @@ def list_items(conn, registry, filters, limit=PAGE_SIZE):
         clause += f" AND ({order_column}, seq) < (?, ?)"
         args.extend(cursor[:2])
     rows = conn.execute(f"""SELECT seq,{order_column} AS page_order,id,title,source_key,source,published,
-        date_precision,first_seen,url,link_kind FROM items WHERE {clause}
+        date_precision,first_seen,url,link_kind,case_number FROM items WHERE {clause}
         ORDER BY {order_column} DESC,seq DESC LIMIT ?""", [*args, limit + 1]).fetchall()
-    items = [{key: row[key] for key in row.keys() if key not in {"seq", "page_order"}} for row in rows[:limit]]
-    for item in items:
+    items = [{key: row[key] for key in row.keys() if key not in {"seq", "page_order", "case_number"}}
+             for row in rows[:limit]]
+    for item, row in zip(items, rows):
         entry = registry[item["source_key"]]
         item["topic"] = entry["topic"]
         item["summary"] = ""
         item["url"] = public_link(item["url"], entry)
         if not item["url"]:
             item["link_kind"] = "missing"
+        if news_events and entry.get("case_authority") and item["link_kind"] == "original":
+            if number := news_events.normalize_case_number(row["case_number"]):
+                item["case_number"] = number
     tail = rows[limit - 1] if len(rows) > limit else None
     return {"items": items, "total": total,
             "next_cursor": encode_cursor(tail["page_order"], tail["seq"], ceiling, scope) if tail else None}
@@ -312,13 +385,14 @@ def source_health(conn, key, latest):
         FROM source_run_history WHERE key=?""", (key,)).fetchone()
     if latest and latest["status"] in {"ok", "empty"}:
         success = max(success or "", latest["observed_at"])
-    # Standby does not count as an attempt or reset a failure streak.
+    # Partial runs break a streak of total failures but do not advance last_success_at.
+    # Standby does not count as an attempt.
     failures = None
     if recent:
         failures = conn.execute("""SELECT count(*) FROM source_run_history
             WHERE key=? AND status='failed' AND observed_at > coalesce( (
                 SELECT max(observed_at) FROM source_run_history
-                WHERE key=? AND status IN ('ok','empty')), '')""", (key, key)).fetchone()[0]
+                WHERE key=? AND status IN ('ok','empty','partial')), '')""", (key, key)).fetchone()[0]
     return {"last_success_at": success, "last_new_at": added,
             "consecutive_failures": failures, "recent_runs": recent}
 
@@ -350,12 +424,9 @@ def event_response(conn, registry, filters):
     allowed = {"id", "cursor"}
     if any(key not in allowed for key in filters):
         raise ValueError("Invalid query parameters")
-    table = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
-    if table is None:
-        # The derived index has not been built yet; this is an empty index, not a failure.
-        return None if filters.get("id", "").strip() else {"events": [], "total": 0, "next_cursor": None}
     event_id = filters.get("id", "").strip()
+    if not news_events.index_is_current(conn, registry):
+        return None if event_id else {"events": [], "total": 0, "next_cursor": None}
     if event_id:
         event = news_events.get_event(conn, event_id)
         if event is None:
@@ -439,6 +510,17 @@ def handler_for(db, registry, web):
     return NewsHandler
 
 
+def refresh_events(db, registry, result):
+    # The catalog is already committed. A failed rebuild leaves the previous index intact.
+    if news_events is None:
+        return
+    try:
+        with closing(writer(db)) as conn:
+            result["events"] = news_events.rebuild(conn, registry, public_link=public_link)
+    except sqlite3.Error as exc:
+        result["events"] = {"error": exc.__class__.__name__}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=ROOT / "data" / "news" / "catalog.sqlite3")
@@ -456,31 +538,30 @@ def main():
         with closing(writer(args.db)):
             pass
         with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(args.db, registry, ROOT / "web")) as httpd:
-            print(f"http://127.0.0.1:{args.port}/", flush=True)
+            print(f"http://127.0.0.1:{httpd.server_port}/", flush=True)
             httpd.serve_forever()
         return
     if args.command == "reindex-events":
         if news_events is None:
             raise SystemExit("Event index module is unavailable")
         with closing(writer(args.db)) as conn, conn:
-            result = news_events.rebuild(conn, registry)
+            result = news_events.rebuild(conn, registry, public_link=public_link)
     elif args.command == "collect":
-        snapshot = trial_fetch.capture(capture_config(registry), datetime.now(sources.CST), detailed=True)
+        now = datetime.now(sources.CST)
+        with closing(writer(args.db)) as conn:
+            revisit_ids = recent_eu_case_ids(conn, registry, now)
+            retry_until = website_retry_until(conn)
+        snapshot = trial_fetch.capture(capture_config(registry, revisit_ids=revisit_ids), now, detailed=True,
+                                       respect_60s_retry=True, retry_until=retry_until)
         with closing(writer(args.db)) as conn, conn:
             result = ingest(conn, registry, snapshot)
+            record_website_retry(conn, snapshot)
             result["sources"] = {status: sum(row["status"] == status for row in snapshot["sources"]) for status in sorted(STATUSES)}
-        # The derived index is rebuilt after ingesting so it never lags a round
-        # behind. A failure here is reported, not fatal: the catalog itself is
-        # already written and the previous index stays intact.
-        if news_events is not None:
-            try:
-                with closing(writer(args.db)) as conn:
-                    result["events"] = news_events.rebuild(conn, registry)
-            except sqlite3.Error as exc:
-                result["events"] = {"error": exc.__class__.__name__}
     else:
         with closing(writer(args.db)) as conn:
             result = backfill(conn, registry, args.directory)
+    if args.command in {"collect", "backfill"}:
+        refresh_events(args.db, registry, result)
     print(json.dumps(result, ensure_ascii=False))
 
 

@@ -4,11 +4,15 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import sources
+import trade_eu_documents
+import trade_notices
+import trade_uk
 
 
 _PAIR_60S = ("每天60秒读懂世界", "每天60秒读懂世界(备用)")
@@ -95,15 +99,24 @@ def _excerpt(entry, title):
                key=len, default="")
 
 
-def _download_feed(source, cfg):
+def _download_feed(source, cfg, *, official_host=None):
+    url = source["url"]
+    options = {}
+    if official_host is not None:
+        parts = urlsplit(_article_url(url))
+        if parts.scheme != "https" or parts.hostname != official_host or parts.port not in (None, 443):
+            raise ValueError("Unexpected official feed URL")
+        options["allow_redirects"] = False
     timeout = cfg["fetch"]["timeout"]
     read_deadline = max(0.1, min(_MAX_READ_DEADLINE, float(source.get("read_deadline", timeout))))
     max_bytes = max(1, min(_MAX_FEED_BYTES, int(source.get("max_bytes", _DEFAULT_FEED_BYTES))))
     deadline = monotonic() + read_deadline
     content = bytearray()
-    with sources.requests.get(source["url"], timeout=min(timeout, read_deadline), stream=True,
-                              headers={"User-Agent": sources.UA}) as response:
+    with sources.requests.get(url, timeout=min(timeout, read_deadline), stream=True,
+                              headers={"User-Agent": sources.UA}, **options) as response:
         response.raise_for_status()
+        if official_host is not None and response.status_code != 200:
+            raise RuntimeError("Unexpected official feed status")
         for chunk in response.iter_content(chunk_size=8192):
             if monotonic() > deadline or len(content) + len(chunk) > max_bytes:
                 raise RuntimeError("Trial feed download exceeded limits")
@@ -356,6 +369,8 @@ def _normalize(raw, source, metadata, now, first_seen):
             "first_seen_at": seen.isoformat()}
     if published is not None and raw.get("published_precision") == "day":
         item["published_precision"] = "day"
+    if isinstance(raw.get("case_number"), str):
+        item["case_number"] = raw["case_number"]
     if raw.get("_tip"):
         item["_tip"] = raw["_tip"]
     return item, published or seen
@@ -385,6 +400,8 @@ def _failure_kind(exc):
     if isinstance(exc, (errors.Timeout, TimeoutError)):
         return "timeout"
     if isinstance(exc, errors.HTTPError):
+        if exc.response is not None and exc.response.status_code == 429:
+            return "rate_limited"
         return "http"
     if isinstance(exc, errors.RequestException):
         return "network"
@@ -393,7 +410,28 @@ def _failure_kind(exc):
     return "other"
 
 
-def capture(cfg, now, previous=None, *, detailed=False):
+def _retry_after(value, now):
+    """Convert a Retry-After header into an aware time; invalid values wait six hours."""
+    value = value.strip() if isinstance(value, str) else ""
+    fallback = timedelta(hours=6)
+    ceiling = datetime.max.replace(tzinfo=now.tzinfo)
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0") or "0"
+        if len(digits) > 12:
+            return ceiling
+        return min(timedelta(seconds=int(digits)), ceiling - now) + now
+    if value:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(now, date.astimezone(now.tzinfo))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return now + min(fallback, ceiling - now)
+
+
+def capture(cfg, now, previous=None, *, detailed=False, respect_60s_retry=False, retry_until=None):
     """Return a JSON-ready v1 snapshot, without writes, deduplication or item caps.
 
     ``trial.fetch`` overrides timeout, retries and window; request timeout is
@@ -404,6 +442,7 @@ def capture(cfg, now, previous=None, *, detailed=False):
     A naive ``now`` means CST. Freshness uses publication or first observation.
     Evidence counts items with both an original link and a feed excerpt.
     ``detailed`` adds elapsed time and a fixed error category to source diagnostics.
+    The website can opt in to pausing the default 60s mirror pair on HTTP 429.
     """
     if not isinstance(now, datetime):
         raise TypeError("now must be a datetime")
@@ -422,12 +461,15 @@ def capture(cfg, now, previous=None, *, detailed=False):
              for source in group if source.get("enabled", True)]
     pair = _fallback_pair(feeds, trial.get("fallback_60s", _PAIR_60S))
     primary, mirror = pair if pair is not None else (None, None)
+    pause_pair = respect_60s_retry and pair is not None and {
+        feeds[index][0]["name"] for index in pair} == set(_PAIR_60S)
+    capture_started = monotonic() if pause_pair else None
     mirror_publishers = {}
     if pair is not None:
         a, b = feeds[primary][0], feeds[mirror][0]
         mirror_publishers[b["name"]] = a.get("publisher") or a["name"]
 
-    def run(index, standby=False):
+    def run(index, skip=None):
         source, cohort = feeds[index]
         metadata = _metadata(source, cohort, mirror_publishers)
         started = monotonic()
@@ -435,18 +477,34 @@ def capture(cfg, now, previous=None, *, detailed=False):
         def result(status, items=(), fresh=0, error=None):
             info = _diagnostics(metadata, status, items, fresh)
             if detailed:
-                info.update(elapsed_ms=None if status == "standby" else round((monotonic() - started) * 1000),
+                info.update(elapsed_ms=None if skip else round((monotonic() - started) * 1000),
                             error_kind=error)
             return items, info
 
-        if standby:
-            return result("standby")
+        if skip:
+            return result(skip)
         error = None
         for _ in range(1 + fetch["retries"]):
             try:
                 kind = source["type"]
+                detail_errors = []
+
+                def note_failure(exc):
+                    detail_errors.append(_failure_kind(exc))
+
                 if kind == "gov_policy_json":
                     raw = _fetch_gov_policy_json(source, fetch_cfg)
+                elif cohort == "extra" and kind == "uk_trade_files":
+                    raw = trade_uk.fetch(source, fetch_cfg, now, _download_feed, on_failure=note_failure)
+                elif cohort == "extra" and kind == "eu_trade_cases":
+                    raw = trade_notices.fetch_eu(source, fetch_cfg, _download_feed)
+                elif cohort == "extra" and kind == "eu_trade_documents":
+                    raw = trade_eu_documents.fetch(source, fetch_cfg, now, _download_feed,
+                                                   on_failure=note_failure,
+                                                   revisit_ids=source.get("revisit_ids", ()))
+                elif cohort == "extra" and kind == "mofcom_trade_notices":
+                    raw = trade_notices.fetch_mofcom(source, fetch_cfg, _download_feed,
+                                                    now=now, on_failure=note_failure)
                 elif cohort == "extra" and kind in _HTML_LISTINGS:
                     raw = _fetch_news_listing(source, fetch_cfg)
                 elif kind == "rss" and (cohort == "extra" or any(
@@ -456,18 +514,30 @@ def capture(cfg, now, previous=None, *, detailed=False):
                     raw = sources.FETCHERS[kind](source, fetch_cfg)
                 rows = [_normalize(item, source, metadata, now, first_seen) for item in raw]
                 items = [item for item, _ in rows]
-                return result("ok" if items else "empty", items, sum(at >= cutoff for _, at in rows))
+                status = "partial" if detail_errors else ("ok" if items else "empty")
+                return result(status, items, sum(at >= cutoff for _, at in rows),
+                              detail_errors[0] if detail_errors else None)
             except Exception as exc:
                 # Never expose exception text: it may contain private URLs or bodies.
-                if detailed:
+                if detailed or pause_pair:
                     error = _failure_kind(exc)
+                    if pause_pair and index in pair and error == "rate_limited":
+                        received = now + timedelta(seconds=monotonic() - capture_started)
+                        deadline = _retry_after(exc.response.headers.get("Retry-After"), received)
+                        outcome = result("failed", error=error)
+                        outcome[1]["retry_until"] = deadline.isoformat()
+                        return outcome
         return result("failed", error=error)
 
     def run_group(index):
+        if index != primary:
+            return [(index, run(index))]
+        if pause_pair and retry_until is not None and retry_until > now:
+            return [(index, run(index, "cooldown")), (mirror, run(mirror, "cooldown"))]
         result = run(index)
-        if index == primary:
-            return [(index, result), (mirror, run(mirror, standby=result[1]["status"] == "ok"))]
-        return [(index, result)]
+        skip = ("cooldown" if "retry_until" in result[1] else
+                "standby" if result[1]["status"] == "ok" else None)
+        return [(index, result), (mirror, run(mirror, skip))]
 
     items, diagnostics = [], []
     if feeds:

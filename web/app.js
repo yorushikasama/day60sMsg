@@ -19,8 +19,8 @@
     hourCycle: 'h23', timeZone: 'Asia/Shanghai',
   });
   const sourceStatuses = new Map([
-    ['ok', '正常'], ['empty', '未发现条目'], ['failed', '采集失败'],
-    ['standby', '待命'], ['unobserved', '未观测'],
+    ['ok', '正常'], ['empty', '未发现条目'], ['partial', '部分成功'], ['failed', '采集失败'],
+    ['standby', '待命'], ['cooldown', '限流暂停'], ['unobserved', '未观测'],
   ]);
   const feed = { request: null, phase: 'idle', cursor: null, total: 0, pageError: false, snapshot: null };
   const ids = new Set();
@@ -482,7 +482,7 @@
   }
 
   const errorKinds = new Map([
-    ['timeout', '请求超时'], ['http', 'HTTP 错误'], ['network', '网络错误'],
+    ['timeout', '请求超时'], ['http', 'HTTP 错误'], ['rate_limited', '上游限流'], ['network', '网络错误'],
     ['parse', '解析失败'], ['format', '格式异常'], ['blocked', '请求被拒绝'],
   ]);
 
@@ -604,6 +604,7 @@
       if (item.source && item.source !== item.source_key && item.source !== name) sourceLine.append(node('span', item.source, 'news-publisher'));
     } else sourceLine.append(node('span', item.source || '来源未标明'));
     if (item.topic) sourceLine.append(node('span', item.topic, 'news-topic'));
+    if (item.case_number) sourceLine.append(node('span', `案号：${item.case_number}`));
     const linkLabel = !href ? '暂无可用链接' : item.link_kind === 'original' ? '原文' :
       item.link_kind === 'aggregator' ? '聚合链接' : '外部链接';
     meta.append(sourceLine, publishedLabel(item), node('span', linkLabel, 'link-kind'));
