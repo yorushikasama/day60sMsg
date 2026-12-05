@@ -288,9 +288,9 @@ python news_feed.py reindex-events    # 从现有资讯原子重建派生事件�
 
 ### 网站发布与回滚（Linux）
 
-[`deploy/news/`](deploy/news/) 提供 API 服务、采集服务、小时定时器及 Nginx 站点样例。安装前按实际主机核对服务账户、域名、证书和路径。样例使用独立的 `day60s-news` 账户、代码目录 `/opt/day60s-news/app`、虚拟环境 `/opt/day60s-news/venv` 和数据库 `/var/lib/day60s-news/catalog.sqlite3`；API 监听 `127.0.0.1:18766`，Nginx 只转发 `/api/items` 和 `/api/sources`。以下步骤仅用于网站；不要动邮件的 `/opt/day60sMsg`、crontab、配置或数据，也不要运行 `main.py` 的发送命令。下节的更新命令仅用于邮件实例。
+[`deploy/news/`](deploy/news/) 提供 API 服务、采集服务、小时定时器、每日数据库备份的服务与定时器，以及 Nginx 站点样例。安装前按实际主机核对服务账户、域名、证书和路径。样例使用独立的 `day60s-news` 账户、代码目录 `/opt/day60s-news/app`、虚拟环境 `/opt/day60s-news/venv` 和数据库 `/var/lib/day60s-news/catalog.sqlite3`；API 监听 `127.0.0.1:18766`，Nginx 只转发 `/api/items` 和 `/api/sources`。以下步骤仅用于网站；不要动邮件的 `/opt/day60sMsg`、crontab、配置或数据，也不要运行 `main.py` 的发送命令。下节的更新命令仅用于邮件实例。
 
-默认发布检查无需 Nginx；Linux 上有 `nginx` 和 `openssl` 时，可另跑 `python -B check_news_release.py --nginx`。它用临时证书、临时数据库和回环端口验证站点样例，不使用生产证书或数据库。GitHub Actions 配置了这项检查；它不替代目标主机上的 `nginx -t` 和服务权限核对。
+默认发布检查无需 Nginx：它先核对 `deploy/news/` 里的每个服务样例都以独立账户运行并隔离邮件实例，再用临时数据库走一遍旧库升级、回填、采集、事件索引和备份恢复，全程不使用生产数据。Linux 上有 `nginx` 和 `openssl` 时，可另跑 `python -B check_news_release.py --nginx`，用临时证书、临时数据库和回环端口验证站点样例。GitHub Actions 配置了这项检查；它不替代目标主机上的 `nginx -t` 和服务权限核对。
 
 **发布**
 
@@ -304,6 +304,14 @@ python news_feed.py reindex-events    # 从现有资讯原子重建派生事件�
    sudo sqlite3 -readonly "$backup_dir/catalog.sqlite3" 'PRAGMA integrity_check;'
    ```
 
+   主机没有 `sqlite3` 命令行时，用已安装版本的 `backup` 子命令，它完成同样的备份和完整性检查；输出中 `"integrity": "ok"` 且退出码为 0 才继续：
+
+   ```bash
+   backup_dir=$(mktemp -d "$HOME/day60s-news-backup.XXXXXX")
+   sudo /opt/day60s-news/venv/bin/python -B /opt/day60s-news/app/news_feed.py \
+       --db /var/lib/day60s-news/catalog.sqlite3 backup --dest "$backup_dir" --keep 7
+   ```
+
 4. 切换网站代码、配置和虚拟环境。若更改了 systemd 单元，执行 `sudo systemctl daemon-reload`；若更改了 Nginx 配置，先执行 `sudo nginx -t`，通过后再重载 Nginx。重启 `day60s-news-api.service`，检查服务日志、本机 `/api/items` 和 `/api/sources`，并通过 HTTPS 确认首页、筛选和两个公开接口正常。验证通过后执行 `sudo systemctl start day60s-news-collect.timer` 恢复采集；`Persistent=true` 可能立即补跑一次，检查下一轮采集日志。
 
 **回滚**
@@ -311,6 +319,26 @@ python news_feed.py reindex-events    # 从现有资讯原子重建派生事件�
 1. 保持采集定时器停止（若已恢复，先暂停并等待采集自然退出）。恢复上一版代码、信源配置、systemd/Nginx 配置和虚拟环境，按发布步骤重新加载变更的配置。旧版若兼容现有数据库，保留现库，不丢弃发布后的收录。
 2. 若旧版不兼容现库或数据库已损坏，先停止网站 API 并确认采集及其他数据库进程均已退出。把现库及已有的 `-wal`、`-shm` 文件一起移到安全位置，避免旧日志混入恢复库；从发布前快照恢复到原路径，并恢复 `day60s-news:day60s-news` 的所有权和原文件权限。快照之后新增的数据不会出现在恢复库里。
 3. 启动或重启网站 API，复查日志、首页和公开接口；通过后再恢复采集定时器。
+
+**定期备份**
+
+`day60s-news-backup.timer` 每天 03:40（Asia/Shanghai，随机延迟不超过 15 分钟）运行一次 `news_feed.py backup --dest /var/lib/day60s-news-backup --keep 7`。样例里的 `--db` 已指向网站库。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now day60s-news-backup.timer
+sudo systemctl start day60s-news-backup.service   # 立即生成第一份快照
+sudo journalctl -u day60s-news-backup.service -n 5 --no-pager
+```
+
+每份快照命名为 `catalog-YYYYMMDD-HHMMSS.sqlite3`，包含已提交的 WAL 内容，完整性检查通过后才落为正式文件；默认保留最近 7 份，只清理符合这个命名的旧快照。快照与网站库在同一块磁盘上，放在网站目录之外，能应付误操作、损坏和失败的升级，不能应付磁盘故障；需要异地留存时，把 `/var/lib/day60s-news-backup` 里的文件复制到别处。手动备份可随时执行：
+
+```bash
+sudo /opt/day60s-news/venv/bin/python -B /opt/day60s-news/app/news_feed.py \
+    --db /var/lib/day60s-news/catalog.sqlite3 backup --dest <目录> --keep 7
+```
+
+`--db` 要显式指向网站库；省略时使用代码目录下的本地库，找不到文件会直接失败，不会新建。从快照恢复按上面「回滚」的第 2、3 步执行，把选定的快照文件复制回原路径。
 
 ## 更新已部署的实例
 

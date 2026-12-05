@@ -38,6 +38,7 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8")}
 SNAPSHOT_DIR = re.compile(r"\d{8}-\d{6}-\d{6}")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+BACKUP_NAME = re.compile(r"catalog-\d{8}-\d{6}\.sqlite3")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_runs (
     key TEXT PRIMARY KEY, status TEXT NOT NULL, observed_at TEXT NOT NULL
@@ -521,6 +522,33 @@ def refresh_events(db, registry, result):
         result["events"] = {"error": exc.__class__.__name__}
 
 
+def backup(db, dest, now, *, keep=7):
+    """Snapshot the catalog consistently; only files named by this command are pruned."""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    name = f"catalog-{now:%Y%m%d-%H%M%S}.sqlite3"
+    target, partial = dest / name, dest / f"{name}.partial"
+    try:
+        with closing(reader(db)) as src, closing(sqlite3.connect(partial)) as copy:
+            src.backup(copy)
+            integrity = copy.execute("PRAGMA integrity_check").fetchone()[0]
+            items = copy.execute("SELECT count(*) FROM items").fetchone()[0]
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    if integrity != "ok":
+        partial.unlink(missing_ok=True)
+        raise sqlite3.DatabaseError(f"Backup integrity check returned {integrity}")
+    partial.chmod(0o640)
+    partial.replace(target)
+    keep = max(1, keep)
+    stale = sorted(path for path in dest.iterdir() if BACKUP_NAME.fullmatch(path.name))[:-keep]
+    for path in stale:
+        path.unlink()
+    return {"backup": str(target), "items": items, "integrity": integrity,
+            "kept": keep, "removed": [path.name for path in stale]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=ROOT / "data" / "news" / "catalog.sqlite3")
@@ -532,7 +560,14 @@ def main():
     backfill_cmd.add_argument("directory", type=Path)
     server = commands.add_parser("serve")
     server.add_argument("--port", type=int, default=8766)
+    backup_cmd = commands.add_parser("backup")
+    backup_cmd.add_argument("--dest", type=Path, required=True)
+    backup_cmd.add_argument("--keep", type=int, default=7)
     args = parser.parse_args()
+    if args.command == "backup":
+        result = backup(args.db, args.dest, datetime.now(sources.CST), keep=args.keep)
+        print(json.dumps(result, ensure_ascii=False))
+        return
     registry = load_registry(args.registry)
     if args.command == "serve":
         with closing(writer(args.db)):

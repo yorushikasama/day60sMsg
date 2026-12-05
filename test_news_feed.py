@@ -249,6 +249,48 @@ class NewsCatalogTest(unittest.TestCase):
             self.assertEqual(news.list_items(conn, registry, {})["total"], 2)
             self.assertEqual(news.event_response(conn, registry, {})["total"], 1)
 
+    def test_backup_snapshots_committed_wal_content_and_prunes_only_its_own_files(self):
+        dest = Path(self.tmp.name) / "backups"
+        dest.mkdir()
+        (dest / "notes.txt").write_text("keep", encoding="utf-8")
+        (dest / "catalog-old.sqlite3").write_bytes(b"not a snapshot")
+        moment = datetime.fromisoformat(NOW)
+        with closing(news.writer(self.db)) as conn:
+            with conn:
+                news.ingest(conn, self.registry, snapshot([article(1), article(2)]))
+            # The rows are still in the write-ahead log while this connection stays open.
+            self.assertGreater(self.db.with_name(self.db.name + "-wal").stat().st_size, 0)
+            first = news.backup(self.db, dest, moment, keep=2)
+        self.assertEqual(first, {"backup": str(dest / "catalog-20261130-120000.sqlite3"), "items": 2,
+                                 "integrity": "ok", "kept": 2, "removed": []})
+        with closing(sqlite3.connect(first["backup"])) as copy:
+            self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(copy.execute("SELECT count(*) FROM items").fetchone(), (2,))
+        second = news.backup(self.db, dest, moment + timedelta(hours=1), keep=2)
+        third = news.backup(self.db, dest, moment + timedelta(hours=2), keep=2)
+        self.assertEqual((second["removed"], third["removed"]), ([], ["catalog-20261130-120000.sqlite3"]))
+        self.assertEqual(sorted(path.name for path in dest.iterdir()),
+                         ["catalog-20261130-130000.sqlite3", "catalog-20261130-140000.sqlite3",
+                          "catalog-old.sqlite3", "notes.txt"])
+
+    def test_backup_failure_leaves_no_partial_file(self):
+        dest = Path(self.tmp.name) / "backups"
+        with self.assertRaises(sqlite3.OperationalError):
+            news.backup(self.db.with_name("missing.sqlite3"), dest, datetime.fromisoformat(NOW))
+        self.assertEqual(list(dest.iterdir()), [])
+
+    def test_backup_command_writes_one_snapshot(self):
+        self.ingest([article(1)])
+        dest = Path(self.tmp.name) / "backups"
+        output = io.StringIO()
+        argv = ["news_feed.py", "--db", str(self.db), "backup", "--dest", str(dest), "--keep", "3"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
+            news.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual((result["items"], result["integrity"], result["kept"], result["removed"]),
+                         (1, "ok", 3, []))
+        self.assertEqual(Path(result["backup"]).parent, dest)
+
     def test_health_tracks_distinct_runs_and_recovery(self):
         self.ingest([article(1)], count=1, elapsed_ms=42)
         self.ingest([article(1)], count=1, elapsed_ms=42)

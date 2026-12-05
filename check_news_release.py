@@ -305,6 +305,16 @@ def check_nginx(root, app, work, upstream):
                     process.wait(timeout=5)
 
 
+def check_units(root):
+    # Every shipped service keeps the mail instance out of reach and runs unprivileged.
+    units = sorted((root / "deploy/news").glob("*.service"))
+    require(units, "No website service units were found")
+    for unit in units:
+        lines = unit.read_text(encoding="utf-8").splitlines()
+        for line in ("User=day60s-news", "ProtectSystem=strict", "InaccessiblePaths=-/opt/day60sMsg"):
+            require(line in lines, f"{unit.name} does not contain `{line}`")
+
+
 def check_release(root, *, nginx=False):
     with TemporaryDirectory(prefix="day60s-release-") as tmp:
         work = Path(tmp)
@@ -333,6 +343,15 @@ def check_release(root, *, nginx=False):
                 check_nginx(root, app, work, base)
         with closing(sqlite3.connect(db)) as conn:
             require(conn.execute("PRAGMA quick_check").fetchone() == ("ok",), "SQLite quick_check failed")
+        backups = work / "backups"
+        saved = run_cli(app, db, "backup", "--dest", str(backups), "--keep", "2")
+        require(saved["integrity"] == "ok" and not list(backups.glob("*.partial")),
+                "Catalog backup did not finish cleanly")
+        # A snapshot must be serviceable as it is, without the original write-ahead log.
+        restored = work / "restored.sqlite3"
+        shutil.copyfile(saved["backup"], restored)
+        with serve(app, restored) as base:
+            check_http(base)
 
 
 def main():
@@ -342,11 +361,12 @@ def main():
     try:
         if args.nginx:
             require(shutil.which("nginx") and shutil.which("openssl"), "--nginx requires nginx and openssl on PATH")
+        check_units(ROOT)
         check_release(ROOT, nginx=args.nginx)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"Website release check failed: {exc}", file=sys.stderr)
         return 1
-    scope = "offline package, migration, backfill, event index, HTTP"
+    scope = "unit isolation, offline package, migration, backfill, event index, HTTP, backup restore"
     print(f"Website release check passed ({scope}{', TLS gateway' if args.nginx else ''}).")
     return 0
 

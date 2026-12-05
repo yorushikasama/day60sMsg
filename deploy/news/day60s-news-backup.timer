@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot the news catalog database daily
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 Asia/Shanghai
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

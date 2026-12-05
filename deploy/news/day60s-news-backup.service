@@ -1,0 +1,17 @@
+[Unit]
+Description=Snapshot the independent news catalog database
+
+[Service]
+Type=oneshot
+User=day60s-news
+Group=day60s-news
+WorkingDirectory=/opt/day60s-news/app
+ExecStart=/opt/day60s-news/venv/bin/python -B /opt/day60s-news/app/news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 backup --dest /var/lib/day60s-news-backup --keep 7
+StateDirectory=day60s-news-backup
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/day60sMsg
