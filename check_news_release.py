@@ -310,9 +310,15 @@ def check_units(root):
     units = sorted((root / "deploy/news").glob("*.service"))
     require(units, "No website service units were found")
     for unit in units:
-        lines = unit.read_text(encoding="utf-8").splitlines()
+        text = unit.read_text(encoding="utf-8")
+        lines = text.splitlines()
         for line in ("User=day60s-news", "ProtectSystem=strict", "InaccessiblePaths=-/opt/day60sMsg"):
             require(line in lines, f"{unit.name} does not contain `{line}`")
+        # SQLite creates its WAL index beside the catalog even for a read-only reader.
+        if "/var/lib/day60s-news/catalog.sqlite3" in text:
+            state = next((line.split("=", 1)[1].split() for line in lines
+                          if line.startswith("StateDirectory=")), ())
+            require("day60s-news" in state, f"{unit.name} opens the catalog but cannot write beside it")
 
 
 def check_release(root, *, nginx=False):
