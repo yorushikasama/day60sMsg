@@ -346,6 +346,11 @@ def check_markup(root):
     for name, version in asset_versions(root).items():
         require(f'./{name}?v={version}"' in html,
                 f"web/index.html does not version ./{name} by its content; run with --stamp-assets")
+    # A web font host can be unreachable; the page must render before it answers.
+    for link in re.findall(r"<link\b[^>]*fonts\.googleapis\.com/css[^>]*>", html):
+        if "<noscript>" in html[:html.find(link)] and html.find(link) < html.find("</noscript>"):
+            continue
+        require('media="print"' in link and "onload=" in link, "Web font stylesheet must not block rendering")
     ids = set(re.findall(r'\bid="([^"]+)"', html))
     missing = sorted(set(re.findall(r"\$\('([a-z0-9-]+)'\)", script)) - ids)
     require(not missing, f"Script references unknown element ids: {missing}")
