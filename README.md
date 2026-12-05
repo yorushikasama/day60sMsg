@@ -294,6 +294,8 @@ python news_feed.py reindex-events    # 从现有资讯原子重建派生事件�
 
 默认发布检查无需 Nginx：它先核对 `deploy/news/` 里的每个服务样例都以独立账户运行并隔离邮件实例，再用临时数据库走一遍旧库升级、回填、采集、事件索引和备份恢复，全程不使用生产数据。Linux 上有 `nginx` 和 `openssl` 时，可另跑 `python -B check_news_release.py --nginx`，用临时证书、临时数据库和回环端口验证站点样例。GitHub Actions 配置了这项检查；它不替代目标主机上的 `nginx -t` 和服务权限核对。
 
+网页按内容版本引用脚本和样式（`app.js?v=…`、`styles.css?v=…`）。CDN 可以让浏览器把这两个文件缓存数小时，而网页本身每次都会重新校验，地址不变就会出现「新网页配旧脚本」。改动 `web/app.js` 或 `web/styles.css` 后运行 `python check_news_release.py --stamp-assets`，并把 `web/index.html` 一并提交；发布检查会拒绝与内容不符的版本号。
+
 **发布**
 
 1. 在候选版本根目录，用网站候选虚拟环境运行 `python check_news_release.py`；通过后再安排发布。在切换前记下当前发布版本，保留可恢复的旧代码（含 `web/`）、`news_sources.yaml`、实际启用的 systemd/Nginx 配置和旧虚拟环境。候选依赖装到独立虚拟环境，不原地升级旧环境；保留虚拟环境原有路径，以免其中的脚本入口失效。

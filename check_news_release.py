@@ -1,6 +1,7 @@
 """Offline smoke check for the independent news website release."""
 
 import argparse
+import hashlib
 import json
 from http.client import HTTPConnection
 from pathlib import Path
@@ -30,6 +31,7 @@ EU_SOURCE = "欧盟委员会·贸易救济公报"
 DAY = "2024-10-30T00:00:00+08:00"
 CASE_NUMBER = "AS689"
 PRIVATE_PATHS = ("config.local.yaml", "data/news/catalog.sqlite3", "preview/snapshot.json", "logs/run.log")
+ASSETS = ("styles.css", "app.js")
 NOTICES = {
     "Notice of initiation": "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=OJ:C_202300160",
     "Final determination": "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=OJ:L_202402754",
@@ -181,8 +183,12 @@ def check_http(base, *, opener=None, gateway=False):
     for path in ("/", "/index.html", "/app.js", "/styles.css"):
         require(request(path), f"Empty static resource: {path}")
     # The entry ships with the gateway route that serves it.
-    require(b'id="events"' in request("/") and b"/api/events" in request("/app.js"),
+    home = request("/")
+    require(b'id="events"' in home and b"/api/events" in request("/app.js"),
             "Web bundle lacks the events entry")
+    for name in ASSETS:
+        version = re.search(rb'\./' + name.encode() + rb'\?v=([0-9a-f]{10})"', home)
+        require(version and request(f"/{name}?v={version[1].decode()}"), f"Versioned asset is not served: {name}")
     for path in (*('/' + name for name in PRIVATE_PATHS), '/preview/', '/news_feed.py',
                  '/api/events?id=unknown'):
         request(path, 404)
@@ -315,10 +321,31 @@ def check_nginx(root, app, work, upstream):
                     process.wait(timeout=5)
 
 
+def asset_versions(root):
+    """Short content hashes; line endings are normalised so every platform agrees."""
+    return {name: hashlib.sha256((root / "web" / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:10]
+            for name in ASSETS}
+
+
+def stamp_assets(root):
+    # A CDN may let browsers keep scripts and stylesheets for hours while the page
+    # itself is revalidated, so each change has to ship under a new address.
+    page = root / "web/index.html"
+    data = page.read_bytes()
+    for name, version in asset_versions(root).items():
+        data, count = re.subn(rb'(\./' + re.escape(name).encode() + rb')\?v=[0-9a-f]{10}"',
+                              rb'\1?v=' + version.encode() + b'"', data)
+        require(count == 1, f"web/index.html must reference ./{name}?v=<version> exactly once")
+    page.write_bytes(data)
+
+
 def check_markup(root):
     # Every element the script looks up by id must exist in the page.
     html = (root / "web/index.html").read_text(encoding="utf-8")
     script = (root / "web/app.js").read_text(encoding="utf-8")
+    for name, version in asset_versions(root).items():
+        require(f'./{name}?v={version}"' in html,
+                f"web/index.html does not version ./{name} by its content; run with --stamp-assets")
     ids = set(re.findall(r'\bid="([^"]+)"', html))
     missing = sorted(set(re.findall(r"\$\('([a-z0-9-]+)'\)", script)) - ids)
     require(not missing, f"Script references unknown element ids: {missing}")
@@ -389,7 +416,13 @@ def check_release(root, *, nginx=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx", action="store_true", help="also check the site through a temporary TLS gateway")
+    parser.add_argument("--stamp-assets", action="store_true",
+                        help="rewrite the script and stylesheet versions in web/index.html, then exit")
     args = parser.parse_args()
+    if args.stamp_assets:
+        stamp_assets(ROOT)
+        print("Asset versions updated in web/index.html.")
+        return 0
     try:
         if args.nginx:
             require(shutil.which("nginx") and shutil.which("openssl"), "--nginx requires nginx and openssl on PATH")
