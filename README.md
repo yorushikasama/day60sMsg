@@ -4,10 +4,14 @@
 
 ## 工作流程
 
+目标流程是统一采集公开资讯并写入同一个库：「日和」展示全部已收录的公开资讯，邮件只精选相邻两期之间收录、且仍符合时效的条目。邮件的配额、去重和摘要不影响网站。
+
+在完成[网站与邮件联合切换](#网站与邮件联合切换仅限获批部署)前，邮件默认沿用下面的兼容流程。
+
 ```
 分时段预抓取（cron 每 3 小时：--crawl）——各源内容实时并入候选池 data/pool.json
   → 每天 8:45 定时任务（--send）：
-      补抓一轮最新 → 合并候选池 → 24 小时窗口过滤 + 7 天滚动去重
+      补抓一轮最新 → 合并候选池 → 按 `fetch.window_hours`（默认 48 小时）过滤 + 7 天滚动去重
       → AI 策展（挑选最有价值的条目、英文翻译成中文、每条 45 字内摘要、生成今日导读）
       → 渲染 600px 内联样式 HTML 邮件 → QQ 邮箱 SMTP 发送（9:00 前送达）
       → 标记已推送、清空候选池
@@ -248,9 +252,9 @@ logs/              按月滚动日志（cron.err 只装堆栈）
 preview/           --preview 输出
 ```
 
-## 信息网页（独立资讯库）
+## 共享资讯库与网页
 
-「日和」直接收录 `news_sources.yaml` 中的公开信源，不读取日报或周报归档，也不受邮件条数和日期窗口限制。现有试采实抓快照可以回填；来源列表只提供有限历史，未抓到的条目无法保证补齐。网页可按标题、来源、主题和日期检索整库，分页不限制总收录量。日期以北京时间为准；没有发布时间时使用首次发现日期。
+「日和」展示 `news_sources.yaml` 中公开信源的全部已收录资讯。共享模式下，邮件也从同一个库取得候选；网页不读取日报或周报归档，也不受邮件条数和日期窗口限制。现有试采实抓快照可以回填；来源列表只提供有限历史，未抓到的条目无法保证补齐。网页可按标题、来源、主题和日期检索整库，分页不限制总收录量。日期以北京时间为准；没有发布时间时使用首次发现日期。
 
 ```bash
 python news_feed.py backfill preview/trial  # 可选：导入已有实抓快照，跳过回放
@@ -258,13 +262,13 @@ python news_feed.py collect                 # 独立抓取一轮，不调用模�
 python news_feed.py serve --port 8766       # 浏览器打开 http://127.0.0.1:8766/
 ```
 
-网站默认使用 `data/news/catalog.sqlite3`，与邮件数据分离。当前公开字段为标题、来源、主题、日期和审核范围内的外链，不展示上游全文或原始快照。采集失败不删除往期条目。三个只读接口 `/api/items`、`/api/sources` 和 `/api/events` 由同源服务提供；预览服务只监听本机，不应直接绑定公网。
+本地默认使用 `data/news/catalog.sqlite3` 作为共享资讯库；邮件的发送凭据、去重记录和归档仍单独保存。网页只公开标题、来源、主题、日期和审核范围内的外链，不展示策展摘录、原始快照或上游全文。采集失败不删除往期条目。三个只读接口 `/api/items`、`/api/sources` 和 `/api/events` 由同源服务提供；预览服务只监听本机，不应直接绑定公网。
 
 搜索、来源、主题和日期都通过「应用筛选」统一生效。可把已应用的关键词、来源和主题保存为当前浏览器的关注，不上传。列表可按发布时间或首次收录时间排序，日期范围跟随所选时间；「仅看新增」按上次成功查看或手动设置的时间筛选。已知发布时间比首次收录早至少 7 天时标为补录。
 
 采集会记录各来源每轮状态、新增量、耗时和脱敏错误类别；来源页显示最近 5 轮。旧库启动时自动补齐表和索引，不清空资讯；历史快照回填不会生成逐轮诊断记录。
 
-网站的「每天60秒」主备源任一返回 HTTP 429 时，按上游 `Retry-After` 暂停这组来源；响应未给出有效重试时间时暂停 6 小时。截止时间保存在网站库中，重启后仍生效，来源页显示「限流暂停」。这不会删除历史条目、阻塞其他信源或改变邮件抓取流程。
+网站的「每天60秒」主备源任一返回 HTTP 429 时，按上游 `Retry-After` 暂停这组来源；响应未给出有效重试时间时暂停 6 小时。截止时间保存在网站库中，重启后仍生效，来源页显示「限流暂停」。这不会删除历史条目、阻塞其他信源或改变默认的邮件独立抓取流程。
 
 ### 事件索引
 
@@ -288,9 +292,11 @@ python news_feed.py reindex-events    # 从现有资讯原子重建派生事件�
 
 接口只公开案号进展和产品与产地聚类，同日同名事件在列表里不返回，按编号取详情也是 404；加 `kind=case` 或 `kind=remedy` 可只取一组。事件标题取其中最新一份文书，列表按最近进展排序。网页的「事件」分区把两组分开呈现，展开一个事件可按时间查看全部文书，最新在前。
 
-### 网站发布与回滚（Linux）
+### 常规网站发布与回滚（Linux，不切换邮件）
 
-[`deploy/news/`](deploy/news/) 提供 API 服务、采集服务、小时定时器、每日数据库备份的服务与定时器，以及 Nginx 站点样例。安装前按实际主机核对服务账户、域名、证书和路径。样例使用独立的 `day60s-news` 账户、代码目录 `/opt/day60s-news/app`、虚拟环境 `/opt/day60s-news/venv` 和数据库 `/var/lib/day60s-news/catalog.sqlite3`；API 监听 `127.0.0.1:18766`，Nginx 只转发 `/api/items`、`/api/sources` 和 `/api/events`。以下步骤仅用于网站；不要动邮件的 `/opt/day60sMsg`、crontab、配置或数据，也不要运行 `main.py` 的发送命令。下节的更新命令仅用于邮件实例。
+[`deploy/news/`](deploy/news/) 提供 API 服务、采集服务、采集定时器、每日数据库备份的服务与定时器，以及 Nginx 站点样例。安装前按实际主机核对服务账户、域名、证书和路径。样例使用独立的 `day60s-news` 账户、代码目录 `/opt/day60s-news/app`、虚拟环境 `/opt/day60s-news/venv` 和数据库 `/var/lib/day60s-news/catalog.sqlite3`；API 监听 `127.0.0.1:18766`，Nginx 只转发 `/api/items`、`/api/sources` 和 `/api/events`。
+
+以下步骤仅发布网站：不要动邮件的 `/opt/day60sMsg`、crontab、配置或数据，也不要运行 `main.py` 的发送命令。采集单元样例包含联合切换用的导出和额外时间点；**尚未切换的纯网站部署**请保留现有小时采集有效配置，或在拟安装的样例中去掉 `--export-digest` 及其路径、`08:35` 的 `OnCalendar`，并仅保留 `StateDirectory=day60s-news`。不要设置邮件的 `catalog.candidates_path` 或添加交接 ACL。已获批且启用联合模式的站点升级时，保留已经验证的交接设置；不要借常规发布改动邮件模式。
 
 默认发布检查无需 Nginx：它先核对 `deploy/news/` 里的每个服务样例都以独立账户运行并隔离邮件实例，再用临时数据库走一遍旧库升级、回填、采集、事件索引和备份恢复，全程不使用生产数据。Linux 上有 `nginx` 和 `openssl` 时，可另跑 `python -B check_news_release.py --nginx`，用临时证书、临时数据库和回环端口验证站点样例。GitHub Actions 配置了这项检查；它不替代目标主机上的 `nginx -t` 和服务权限核对。
 
@@ -343,6 +349,65 @@ sudo /opt/day60s-news/venv/bin/python -B /opt/day60s-news/app/news_feed.py \
 ```
 
 `--db` 要显式指向网站库；省略时使用代码目录下的本地库，找不到文件会直接失败，不会新建。从快照恢复按上面「回滚」的第 2、3 步执行，把选定的快照文件复制回原路径。
+
+### 网站与邮件联合切换（仅限获批部署）
+
+公共新闻只有一个权威库：`/var/lib/day60s-news/catalog.sqlite3`。网站继续从该库查询；邮件不直接打开 SQLite，只读 `/var/lib/day60s-news-handoff/candidates.json`，这是从库生成、可丢弃和重建的私有候选导出，不是第二个库、邮件状态或公开 API。不要放进网站根目录，也不要让 Nginx 提供下载。此节是获批联合部署的操作指引，不表示已经切换或验证生产环境。
+
+**采集、恢复与权限**
+
+采集样例的 `news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 collect --export-digest /var/lib/day60s-news-handoff/candidates.json` 原子替换候选文件，文件模式为 `0640`。`StateDirectory=day60s-news day60s-news-handoff` 由 systemd 在服务启动前以 `0750` 准备独立的数据库目录与交接目录。定时器保留小时运行，另在北京时间（`Asia/Shanghai`）08:35 触发同一个 oneshot 服务；服务已在运行时，systemd 不会并行启动第二个实例。不要另设 cron/服务或直接运行第二个 `collect`；`Persistent=true` 可能在主机恢复后补跑，不保证 08:35 那轮一定在发信前成功。安装前在支持的 Linux 主机核对实际单元和时间表达式：
+
+```bash
+systemd-analyze verify deploy/news/day60s-news-collect.service deploy/news/day60s-news-collect.timer
+systemd-analyze calendar '*-*-* 08:35:00 Asia/Shanghai'
+```
+
+首次准备交接时，先保持邮件路径未设置，让采集服务启动以创建目录。在设置下述 ACL 后重新发布。文件缺失或导出失败时，可先暂停定时器并等采集自然退出，再以采集账户重建。此命令只从现有库导出，不重新抓取或发信；重新导出也不能补齐漏采的新闻。验证文件和权限后再恢复定时器。
+
+```bash
+sudo -u day60s-news -- /opt/day60s-news/venv/bin/python -B /opt/day60s-news/app/news_feed.py \
+  --db /var/lib/day60s-news/catalog.sqlite3 export-digest /var/lib/day60s-news-handoff/candidates.json
+```
+
+用已确认的实际邮件 cron 账户替换示例变量 `mail_user`（须与采集账户隔离、没有数据库组权限）。仅给它交接目录的穿越权和候选文件读权，不给目录写权、数据库或备份访问权；不要将其加入 `day60s-news` 组，也不要放宽模式或给其他用户开放。
+
+推荐用 POSIX ACL 控制交接访问（`setfacl`/`getfacl` 来自 `acl` 包；主机未装时先 `sudo apt-get install acl`，装不上就用下述回退方案）。仅给当前文件设置 ACL 无效：原子替换会换 inode。应在交接目录设命名用户的默认 ACL，令同目录新建的临时文件继承；临时文件创建为 `0600` 时 ACL mask 可能暂时屏蔽命名用户，最终 `0640` 的 mode/ACL mask 必须实际恢复读权。不要假定所有文件系统或发布方式都保留默认 ACL。
+
+```bash
+mail_user=REPLACE_WITH_ACTUAL_MAIL_CRON_USER
+handoff=/var/lib/day60s-news-handoff
+sudo setfacl -m "u:$mail_user:--x,d:u::rwx,d:u:$mail_user:r--,d:g::---,d:m::r--,d:o::---" "$handoff"
+# 在设置 ACL 后至少发布两次；每次都重复下面的检查。
+sudo getfacl -p "$handoff" "$handoff/candidates.json"
+stat -c '%a %U:%G' "$handoff" "$handoff/candidates.json"
+sudo -u "$mail_user" -- test -r "$handoff/candidates.json"
+sudo -u "$mail_user" -- test ! -w "$handoff/candidates.json"
+sudo -u "$mail_user" -- test ! -w "$handoff"
+sudo -u "$mail_user" -- test ! -x /var/lib/day60s-news
+```
+
+确认目录仍是 `0750`、新文件仍是 `0640`，且邮件账户在定时任务的实际运行环境也只能读交接文件。默认 ACL 不生效、ACL mask 吞掉读权或访问边界核对失败时，保持邮件独立模式；不要靠每次发布后手工补 ACL 或放宽数据库权限。
+
+主机无法安装 `acl` 时的回退：把邮件账户加入 `day60s-news` 组并依赖目录 `0750`/文件 `0640` 的组权限——这要求交接目录与候选文件的属组就是 `day60s-news`（systemd `StateDirectory` 默认如此）。该方案比命名用户 ACL 粗：组内所有成员都能读候选，因此仅当邮件账户是该组唯一的其他成员时才可接受；`test -r`/`test ! -w` 等边界核对同样要先通过。两个方案都不满足时，保持邮件独立模式，不要临时放宽目录或数据库权限。
+
+**影子验证与切换条件**
+
+1. 在隔离的测试目录、临时库和独立邮件状态下先试跑。用相同时间窗和同一份既有发送历史的副本，以路径未设置的旧模式为基准，分别用 `--dry-run` 看候选、用 `--preview` 对比策展；从 `--no-llm` 开始，确保对比阶段无 SMTP 连接。不要用 `--send-test`（真实发信）、发送、补偿发送或周报命令。旧模式预览会补抓并写候选池，不要用正式池来试。
+2. 逐源核对批准的公开信源，至少覆盖 **BBC World、OpenAI 官方博客、Al Jazeera**：在目标运行环境检查来源登记、抓取状态、近期条目与可用原文链接，且符合邮件资格的候选确实进入导出。检查漏项、重复、发布时间、来源/版块、失败或空回包以及近期开窗时的候选质量；低频源当天没发稿不等于抓取失败，但不能用旧回填或成功退出代替实抓验证。仅使用获批公开信源；认证源、私有 RSSHub/X、内网地址、Cookie/令牌和私有配置默认不纳入共享库或导出。若邮件依赖未获批私源，先明确缺口，不要自动迁移或假称等价。The Guardian World 因部署主机被上游持续 403 已移出清单（见 `news_sources.yaml` 注释）；在主机实测可用前不要加回，也不要让它的失败阻塞切换评估。
+3. 保留邮件实例的有效策展配置（含 `fetch.window_hours`、`fetch.max_per_source`、来源启用/权重、`budget`、`interests`、模型与降级设置），不要用网站源配置或仓库默认值覆盖邮件现有定制。核对邮件实例、虚拟环境、工作目录、投递与补偿时刻、收件人、去重、已发标记、存档、Atom、推送和机会缓存继续使用原有路径与设置；切换的是候选输入，不是邮件运行目录或发送状态。
+4. 获批后，必须在 08:45 北京时间主邮件任务（或实际配置的更早触发时刻）前确认 08:35 采集已退出、交接可读且有足够新鲜的有效候选，并已通过上述对照。协调暂停旧的 `--crawl` cron，确保旧任务已退出；保留既有正式发送与补偿调度，不要并跑两套发信。在邮件实例的本地覆盖显式设置下项；默认不设置。不要把它写入网站配置或当作常规网站发布的一步。
+
+   ```yaml
+   catalog:
+     candidates_path: /var/lib/day60s-news-handoff/candidates.json
+   ```
+
+**截止与回滚**
+
+到发信前的截止时间仍缺文件、不可读、无效、过旧、无有效候选或未通过覆盖/权限核对，就不要切换；若已启用，应在下一次计划发送或补偿前处理，不要指望配置了路径后自动切回旧抓取。可在时间允许时修复并复验，否则取消 `catalog.candidates_path`（确认合并后的有效配置确实未设置），恢复旧 `--crawl` cron，沿用旧池并恢复独立补抓。先用原邮件实例的 `--status` 核对当天是否已发；若已经发送，不清标记、不手动重发。不要让补偿任务与人工发送重叠。
+
+切换前保留旧池 `data/pool.json`、有效配置和 crontab 的受保护副本；切换和回滚时均保留当前的 `data/seen.json`、`data/last_sent.json`、发送/告警状态及存档，不用旧备份覆盖最新发送记录。旧池在停爬期间可能已过期，只按原有时间窗用可用部分并补抓，不把候选导出回灌旧池。邮件回滚不需要恢复、复制或删除网站库；确认无消费者后才可移除交接 ACL、额外触发与导出配置，候选文件可删除。网站库的备份和回滚仍按上节执行；若网站要回退到不支持交接导出的版本，先让邮件回到独立模式。
 
 ## 更新已部署的实例
 

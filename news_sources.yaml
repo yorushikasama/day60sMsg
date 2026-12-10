@@ -1,9 +1,10 @@
-# Website-only source registry. Titles and original/aggregator links only by default.
+# Shared public source registry. The website exposes only approved fields and links.
 # Each row: [source name, fetch type, feed URL, section, topic, allowed article hosts]
 sources:
   - [每天60秒读懂世界, 60s, 'https://60s.viki.moe/v2/60s', 国内, 国内动态, []]
   - ['每天60秒读懂世界(备用)', 60s, 'https://60s-api.viki.moe/v2/60s', 国内, 国内动态, []]
   - [BBC World, rss, 'https://feeds.bbci.co.uk/news/world/rss.xml', 国际, 全球事务, [www.bbc.com, www.bbc.co.uk]]
+  # The Guardian World 已移除：服务器 IP 自 2026-11-24 起被持续 403。
   - [Al Jazeera, rss, 'https://www.aljazeera.com/xml/rss/all.xml', 国际, 全球事务, [www.aljazeera.com]]
   - [IT之家, rss, 'https://www.ithome.com/rss/', 国内, 科技产业, [www.ithome.com, m.ithome.com]]
   - [少数派, rss, 'https://sspai.com/feed', 国内, 科技产业, [sspai.com]]
@@ -76,6 +77,20 @@ options:
   欧盟委员会·贸易救济公报: {case_authority: eu-commission, archive_case_ids: [2684]}
   国家统计局·最新发布: {max_bytes: 6291456, read_deadline: 45}
   Shopify·更新日志: {max_bytes: 4194304, read_deadline: 30}
+  # Preserve the old mail parser's link-based ID, including relative links.
+  BBC World: {legacy_rss_id: true}
+  Al Jazeera: {legacy_rss_id: true}
+  IT之家: {legacy_rss_id: true}
+  少数派: {legacy_rss_id: true}
+  OpenAI 官方博客: {legacy_rss_id: true}
+  Google DeepMind: {legacy_rss_id: true}
+  Hugging Face: {legacy_rss_id: true}
+  TechCrunch AI: {legacy_rss_id: true}
+  The Verge AI: {legacy_rss_id: true}
+  The Decoder: {legacy_rss_id: true}
+  Simon Willison: {legacy_rss_id: true}
+  量子位: {legacy_rss_id: true}
+  MIT Tech Review AI: {legacy_rss_id: true}
   AI·Anthropic: {query: Anthropic}
   AI·行业动态: {query: artificial intelligence}
   AI·监管政策: {query: AI regulation}

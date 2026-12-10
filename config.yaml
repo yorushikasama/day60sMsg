@@ -62,6 +62,11 @@ opportunities:
   max_age_hours: 36
   max_items: 2
 
+# 共享候选快照：仅在显式指定本地文件时启用。相对路径以项目目录为准。
+# 留空（默认）使用旧抓取流程；清空路径可回退。共享模式用 --dry-run 检查快照。
+catalog:
+  candidates_path: null
+
 fetch:
   window_hours: 48       # 只收录最近 N 小时发布的内容（无日期的源不受限）。
                          # 48h 而非 24h：官方博客等一手源发布频率低（几天一篇），
@@ -105,11 +110,9 @@ sources:
     url: http://feeds.bbci.co.uk/news/world/rss.xml
     section: 国际
     weight: 6
-  - name: The Guardian World
-    type: rss
-    url: https://www.theguardian.com/world/rss
-    section: 国际
-    weight: 5
+  # The Guardian World：2026-11-24 起数据中心 IP 被 Guardian 持续 403，
+  # 生产连续两周抓取失败且邮件归档零条目，故不作为登记信源。恢复需先在
+  # 部署主机实测可用，或改走可访问的镜像渠道。
   - name: Al Jazeera
     type: rss
     url: https://www.aljazeera.com/xml/rss/all.xml

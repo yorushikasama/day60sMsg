@@ -1,4 +1,4 @@
-"""Independent public news catalog. No mail configuration or send state is loaded."""
+"""Shared public news catalog. No mail configuration or send state is loaded."""
 
 import argparse
 import base64
@@ -8,9 +8,11 @@ from datetime import date, datetime, timedelta
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yaml
@@ -40,6 +42,9 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8")}
 SNAPSHOT_DIR = re.compile(r"\d{8}-\d{6}-\d{6}")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+DIGEST_COVERAGE = timedelta(days=7)
+DIGEST_TIP_AGE = timedelta(hours=24)
+ITEM_ADDITIONS = ("case_number", "legacy_id", "digest_excerpt")
 BACKUP_NAME = re.compile(r"catalog-\d{8}-\d{6}\.sqlite3")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_runs (
@@ -72,7 +77,16 @@ CREATE TABLE IF NOT EXISTS items (
     display_day TEXT NOT NULL,
     url TEXT,
     link_kind TEXT NOT NULL,
-    case_number TEXT
+    case_number TEXT,
+    legacy_id TEXT,
+    digest_excerpt TEXT
+);
+CREATE TABLE IF NOT EXISTS digest_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    cutoff TEXT NOT NULL,
+    tip TEXT,
+    tip_at TEXT,
+    tip_source TEXT
 );
 CREATE INDEX IF NOT EXISTS items_order ON items(sort_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS items_source ON items(source_key);
@@ -95,7 +109,7 @@ def load_registry(path):
         registry[name] = {"name": name, "type": kind, "url": url, "section": section,
                           "topic": topic, "hosts": frozenset(hosts),
                           **{key: extras[key] for key in ("query", "max_bytes", "read_deadline", "case_authority",
-                                                         "archive_case_ids") if key in extras}}
+                                                         "archive_case_ids", "legacy_rss_id") if key in extras}}
     return registry
 
 
@@ -143,19 +157,21 @@ def writer(path):
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
-        if not _has_case_number(conn):
+        if set(ITEM_ADDITIONS) - _item_columns(conn):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if not _has_case_number(conn):
-                    conn.execute("ALTER TABLE items ADD COLUMN case_number TEXT")
+                columns = _item_columns(conn)
+                for column in ITEM_ADDITIONS:
+                    if column not in columns:
+                        conn.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT")
         return conn
     except BaseException:
         conn.close()
         raise
 
 
-def _has_case_number(conn):
-    return any(row[1] == "case_number" for row in conn.execute("PRAGMA table_info(items)"))
+def _item_columns(conn):
+    return {row[1] for row in conn.execute("PRAGMA table_info(items)")}
 
 
 def reader(path):
@@ -235,12 +251,17 @@ def ingest(conn, registry, snapshot, *, record_history=True):
         precision = ("day" if row.get("published_precision") == "day" else "time") if published else "unknown"
         formal_number = (news_events.normalize_case_number(row.get("case_number"))
                          if news_events and source.get("case_authority") and kind == "original" else None)
+        legacy_id = row.get("legacy_id") or (None if source.get("legacy_rss_id") else upstream_id)
+        if not isinstance(legacy_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,160}", legacy_id):
+            legacy_id = None
+        excerpt = text(row.get("summary"), 360) or None
         order = published or seen
         created = conn.execute("""INSERT OR IGNORE INTO items
-            (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,url,link_kind,case_number)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (id,title,source_key,source,published,date_precision,first_seen,last_seen,sort_at,display_day,
+             url,link_kind,case_number,legacy_id,digest_excerpt)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (stable_id, title, key, publisher or key, published, precision, seen, observed, order,
-             order[:10], url, kind, formal_number)).rowcount
+             order[:10], url, kind, formal_number, legacy_id, excerpt)).rowcount
         if created:
             report["new"] += 1
             additions[key] += 1
@@ -260,10 +281,14 @@ def ingest(conn, registry, snapshot, *, record_history=True):
             order = published or seen
             conn.execute("""UPDATE items SET title=?,source=?,published=?,date_precision=?,first_seen=?,
                 last_seen=?,sort_at=?,display_day=?,url=?,link_kind=?,
-                case_number=COALESCE(?, case_number) WHERE id=?""",
+                case_number=COALESCE(?, case_number),
+                legacy_id=CASE WHEN ? THEN COALESCE(?, legacy_id) ELSE COALESCE(legacy_id, ?) END,
+                digest_excerpt=CASE WHEN ? THEN COALESCE(?, digest_excerpt) ELSE COALESCE(digest_excerpt, ?) END
+                WHERE id=?""",
                 (title if current else old_title, (publisher or key) if current else old_source,
                  published, precision, seen, max(old_last, observed), order, order[:10], url, kind,
-                 formal_number if current else None, stable_id))
+                 formal_number if current else None, current, legacy_id, legacy_id,
+                 current, excerpt, excerpt, stable_id))
         if not url:
             report["without_link"] += 1
     for key, row in diagnostics.items():
@@ -528,6 +553,78 @@ def refresh_events(db, registry, result):
         result["events"] = {"error": exc.__class__.__name__}
 
 
+def record_digest_capture(conn, registry, snapshot):
+    """Advance the export cutoff only for a live round with usable source results."""
+    observed = timestamp(snapshot["observed_at"])
+    usable = {row["name"] for row in snapshot["sources"]
+              if row.get("name") in registry and row.get("status") in {"ok", "empty", "partial"}}
+    if not usable:
+        return False
+    pair = set(trial_fetch._PAIR_60S)
+    tip, tip_source = None, None
+    for row in snapshot["items"]:
+        key = row.get("source_key")
+        if key in usable & pair and registry[key]["type"] == "60s" and (value := text(row.get("_tip"), 120)):
+            tip, tip_source = value, key
+            break
+    conn.execute("""INSERT INTO digest_state VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET cutoff=excluded.cutoff,
+        tip=coalesce(excluded.tip, digest_state.tip), tip_at=coalesce(excluded.tip_at, digest_state.tip_at),
+        tip_source=coalesce(excluded.tip_source, digest_state.tip_source)
+        WHERE excluded.cutoff >= digest_state.cutoff""", (observed, tip, observed if tip else None, tip_source))
+    return True
+
+
+def export_digest(db, registry, dest):
+    """Publish a replaceable local mail projection, never an HTTP resource."""
+    dest = Path(dest)
+    db_path = Path(db).resolve()
+    target = dest.resolve()
+    if (target in {db_path, *[db_path.with_name(db_path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]}
+            or (ROOT / "web").resolve() in target.parents or dest.is_symlink()):
+        raise ValueError("Digest destination must be a separate private file")
+    with closing(reader(db)) as conn:
+        conn.execute("BEGIN")
+        state = conn.execute("SELECT cutoff,tip,tip_at,tip_source FROM digest_state WHERE singleton=1").fetchone()
+        if state is None:
+            raise ValueError("No successful live capture to export")
+        cutoff = datetime.fromisoformat(state["cutoff"])
+        lower = timestamp((cutoff - DIGEST_COVERAGE).isoformat())
+        tip = ""
+        if state["tip_source"] in registry and state["tip_at"]:
+            if timedelta(0) <= cutoff - datetime.fromisoformat(state["tip_at"]) < DIGEST_TIP_AGE:
+                tip = state["tip"]
+        items = []
+        rows = conn.execute("""SELECT id,legacy_id,source_key,source,title,digest_excerpt,url,published,first_seen
+            FROM items WHERE first_seen > ? AND first_seen <= ? ORDER BY first_seen DESC, seq DESC""",
+                            (lower, state["cutoff"]))
+        for row in rows:
+            source = registry.get(row["source_key"])
+            if source is None:
+                continue
+            items.append({"id": row["legacy_id"] or row["id"], "catalog_id": row["id"],
+                          "source_key": row["source_key"], "source": row["source"], "section": source["section"],
+                          "title": row["title"], "summary": row["digest_excerpt"] or "",
+                          "url": public_link(row["url"], source) or "", "published": row["published"],
+                          "first_seen": row["first_seen"]})
+        payload = {"version": 1, "cutoff": state["cutoff"], "coverage_start": lower, "items": items, "tip": tip}
+
+    partial = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, prefix=".digest-",
+                                delete=False) as output:
+            partial = Path(output.name)
+            json.dump(payload, output, ensure_ascii=False, separators=(",", ":"))
+            output.flush()
+            os.fsync(output.fileno())
+        partial.chmod(0o640)
+        partial.replace(dest)
+    finally:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+    return {"cutoff": payload["cutoff"], "items": len(items)}
+
+
 def backup(db, dest, now, *, keep=7):
     """Snapshot the catalog consistently; only files named by this command are pruned."""
     dest = Path(dest)
@@ -560,7 +657,10 @@ def main():
     parser.add_argument("--db", type=Path, default=ROOT / "data" / "news" / "catalog.sqlite3")
     parser.add_argument("--registry", type=Path, default=ROOT / "news_sources.yaml")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("collect")
+    collector = commands.add_parser("collect")
+    collector.add_argument("--export-digest", type=Path, metavar="PATH")
+    digest_cmd = commands.add_parser("export-digest")
+    digest_cmd.add_argument("destination", type=Path)
     commands.add_parser("reindex-events")
     backfill_cmd = commands.add_parser("backfill")
     backfill_cmd.add_argument("directory", type=Path)
@@ -587,6 +687,8 @@ def main():
             raise SystemExit("Event index module is unavailable")
         with closing(writer(args.db)) as conn, conn:
             result = news_events.rebuild(conn, registry, public_link=public_link)
+    elif args.command == "export-digest":
+        result = export_digest(args.db, registry, args.destination)
     elif args.command == "collect":
         now = datetime.now(sources.CST)
         with closing(writer(args.db)) as conn:
@@ -597,12 +699,16 @@ def main():
         with closing(writer(args.db)) as conn, conn:
             result = ingest(conn, registry, snapshot)
             record_website_retry(conn, snapshot)
+            export_ready = record_digest_capture(conn, registry, snapshot)
             result["sources"] = {status: sum(row["status"] == status for row in snapshot["sources"]) for status in sorted(STATUSES)}
     else:
         with closing(writer(args.db)) as conn:
             result = backfill(conn, registry, args.directory)
     if args.command in {"collect", "backfill"}:
         refresh_events(args.db, registry, result)
+    if args.command == "collect" and args.export_digest is not None:
+        result["digest"] = (export_digest(args.db, registry, args.export_digest) if export_ready
+                            else {"status": "unchanged", "reason": "no_usable_source"})
     print(json.dumps(result, ensure_ascii=False))
 
 

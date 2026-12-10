@@ -1,9 +1,11 @@
 """执行编排：抓取、策展、日发送流水线、周报、状态一览。"""
+import json
 import logging
 import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import archive
 import email_builder
@@ -31,8 +33,138 @@ def _seen():
     return SeenStore(data_path("seen.json"))
 
 
+def catalog_enabled(cfg):
+    settings = cfg.get("catalog")
+    if settings is None:
+        return False
+    if not isinstance(settings, dict):
+        raise ValueError("catalog 必须是配置对象")
+    path = settings.get("candidates_path")
+    if path is not None and not isinstance(path, str):
+        raise ValueError("catalog.candidates_path 必须是本地文件路径")
+    return bool(path and path.strip())
+
+
+def _catalog_snapshot(cfg):
+    path = cfg["catalog"]["candidates_path"].strip()
+    if "://" in path or path.replace("\\", "/").startswith("//"):
+        raise ValueError("catalog.candidates_path 必须是本地文件路径")
+    with (Path(BASE_DIR) / path).open(encoding="utf-8") as f:
+        data = json.load(f)
+    if (not isinstance(data, dict) or type(data.get("version")) is not int
+            or data["version"] != 1 or not isinstance(data.get("items"), list)
+            or not isinstance(data.get("tip", ""), str)):
+        raise ValueError("共享候选快照格式错误，需 version: 1、items 列表与可选 tip 字符串")
+    cutoff = state.parse_iso_timestamp(data.get("cutoff"))
+    coverage = state.parse_iso_timestamp(data.get("coverage_start"))
+    if coverage > cutoff or cutoff > datetime.now(CST):
+        raise ValueError("共享候选快照覆盖时段或截止时间无效")
+
+    fields = ("id", "catalog_id", "source_key", "source", "section", "title", "summary", "url")
+    items = []
+    for row in data["items"]:
+        if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) for k in fields)
+                or any(not row[k].strip() for k in ("id", "catalog_id", "source_key", "title"))
+                or "published" not in row):
+            raise ValueError("共享候选快照条目格式错误")
+        items.append({**{k: row[k] for k in fields},
+                      "published": (state.parse_iso_timestamp(row["published"])
+                                    if row["published"] is not None else None),
+                      "first_seen": state.parse_iso_timestamp(row.get("first_seen"))})
+    return cutoff, coverage, items, data.get("tip", "")
+
+
+def _catalog_window(cfg):
+    cutoff, coverage, items, tip = _catalog_snapshot(cfg)
+    previous = state.catalog_cutoff()
+    hours = int((cfg.get("fetch") or {}).get("window_hours", 24))
+    if hours <= 0:
+        raise ValueError("fetch.window_hours 必须为正数")
+    lower = previous or datetime.now(CST) - timedelta(hours=hours)
+    if cutoff <= lower:
+        raise RuntimeError("共享候选快照截止时间没有推进或已超出启动窗口")
+    if coverage > lower:
+        raise RuntimeError("共享候选快照没有覆盖所需的发送窗口")
+    return [it for it in items if lower < it["first_seen"] <= cutoff], tip, cutoff
+
+
+def _catalog_url(url):
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme in ("http", "https") and parsed.hostname
+                and parsed.username is None and not any(c.isspace() or c in '\\"<>' for c in url)):
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
+def _catalog_overrides(items, cfg):
+    budget = cfg.get("budget") or {}
+    default = next((name for name in ("国内", *budget) if budget.get(name, 0) > 0), "国内")
+    overrides = {s["name"]: s for s in cfg.get("sources") or []}
+    for item in items:
+        local = overrides.get(item["source_key"], {})
+        registry_section = item["section"]
+        section = local.get("section") or registry_section
+        if section not in budget:
+            section = registry_section if registry_section in budget else default
+        # 共享清单决定候选范围；发信配置只用于本地分栏、权重排序。
+        item.update(section=section, weight=int(local.get("weight", 1)), url=_catalog_url(item["url"]))
+
+
+class _CatalogSeenStore(SeenStore):
+    def _load(self):
+        # 共享预览/测试不能触发旧去重库的损坏自动归档。
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return
+        if not isinstance(data, dict):
+            raise ValueError("去重库必须是 JSON 对象")
+        self.records = (data.get("records") or {}) if "records" in data else data
+        self.titles = data.get("titles") or {} if "records" in data else {}
+        if not isinstance(self.records, dict) or not isinstance(self.titles, dict):
+            raise ValueError("去重库 records/titles 必须是 JSON 对象")
+
+
+def _catalog_seen_id(item):
+    return "catalog:" + item["catalog_id"]
+
+
+def _curate_from_catalog(cfg, use_llm):
+    items, tip, cutoff = _catalog_window(cfg)
+    _catalog_overrides(items, cfg)
+    seen = _CatalogSeenStore(Path(BASE_DIR) / "data" / "seen.json")
+    items = [it for it in seen.filter_new(items) if _catalog_seen_id(it) not in seen.records]
+    fetch = cfg.get("fetch") or {}
+    deadline = datetime.now(CST) - timedelta(hours=int(fetch.get("window_hours", 24)))
+    # Keep the original publication field unknown, but apply freshness to first observation.
+    items = [it for it in items if (it["published"] or it["first_seen"]) >= deadline]
+    items = sources.filter_fresh(items, {**cfg, "fetch": fetch})
+    items = seen.filter_by_title(items, days=2)
+    # 同一快照内保留一个条目，兼容两种 ID（包括镜像源）。
+    kept, legacy_ids, catalog_ids = [], set(), set()
+    for it in items:
+        if it["id"] not in legacy_ids and it["catalog_id"] not in catalog_ids:
+            kept.append(it)
+            legacy_ids.add(it["id"])
+            catalog_ids.add(it["catalog_id"])
+    intro, sections = _curate(kept, cfg, seen, use_llm, diverse_fallback=True)
+    if not any(sec["items"] for sec in sections):
+        raise RuntimeError("共享候选快照未选出可发送条目")
+    # 排序权重仅在邮件策展期间使用，不能写入存档或任何后续输出。
+    for section in sections:
+        for it in section["items"]:
+            it.pop("weight", None)
+    return intro, sections, tip, cutoff, seen
+
+
 def crawl(cfg):
     """分时段抓取：结果并入候选池，供发送时策展使用。"""
+    if catalog_enabled(cfg):
+        raise RuntimeError("共享候选模式不执行 --crawl，请使用 --dry-run 检查快照")
     items = sources.fetch_all(cfg)
     if not items:
         raise RuntimeError("本次抓取所有源均失败，未入池任何内容")
@@ -40,6 +172,10 @@ def crawl(cfg):
 
 
 def dry_run(cfg):
+    if catalog_enabled(cfg):
+        items, _, cutoff = _catalog_window(cfg)
+        log.info("dry-run: 共享候选截止 %s，发送窗口内 %d 条（未抓取）", cutoff.isoformat(), len(items))
+        return
     items = sources.fetch_all(cfg)
     fresh = sources.filter_fresh(items, cfg)
     log.info("dry-run: 抓取 %d 条，时间窗过滤后 %d 条", len(items), len(fresh))
@@ -49,6 +185,8 @@ def dry_run(cfg):
 
 def curate_from_pool(cfg, use_llm=True, topup=True):
     """补抓并入池 -> 去重 -> 时间窗过滤 -> AI 策展。返回 (intro, sections, tip, pool)。"""
+    if catalog_enabled(cfg):
+        raise RuntimeError("共享候选模式不使用旧候选池")
     pool = _pool(cfg)
     if topup:  # 发送前最后补抓一轮，把最近几小时的新闻捞进来
         fresh = sources.fetch_all(cfg)
@@ -66,21 +204,28 @@ def curate_from_pool(cfg, use_llm=True, topup=True):
     items = seen.filter_new(items)
     items = sources.filter_fresh(items, cfg)
     items = seen.filter_by_title(items, days=2)  # 跨天主题去重
+    intro, sections = _curate(items, cfg, seen, use_llm)
+    return intro, sections, tip, pool
+
+
+def _curate(items, cfg, seen, use_llm, *, diverse_fallback=False):
     if not items:
-        raise RuntimeError("24 小时窗口内没有新内容，跳过本次推送")
+        raise RuntimeError("时间窗口内没有新内容，跳过本次推送")
     log.info("候选条目共 %d 条，开始策展", len(items))
 
     recent_titles = seen.recent_titles(days=2)
     llm_cfg = cfg.get("llm") or {}
     if not use_llm:
         llm_cfg = {**llm_cfg, "api_key": ""}
-    intro, sections = llm.curate(items, {**cfg, "llm": llm_cfg},
-                                 recent_titles=recent_titles)
+    curation_cfg = {k: cfg[k] for k in ("budget", "interests") if k in cfg}
+    if diverse_fallback:
+        curation_cfg["diverse_fallback"] = True
+    intro, sections = llm.curate(items, {**curation_cfg, "llm": llm_cfg}, recent_titles=recent_titles)
 
     # 按 budget 键序排定版块顺序，不依赖 LLM 的返回顺序
     order = list((cfg.get("budget") or {}).keys())
     sections.sort(key=lambda s: order.index(s["name"]) if s["name"] in order else len(order))
-    return intro, sections, tip, pool
+    return intro, sections
 
 
 def _wait_seconds_until(hhmm):
@@ -118,10 +263,18 @@ def _load_opportunities(cfg, now, *, same_day=False):
 def run_daily(cfg, send_test=False, no_llm=False, preview=False):
     """日发送流水线：策展 -> 渲染 -> （等待准点）-> 发送 -> 存档/推送/状态更新。
 
-    preview 模式只生成 preview/preview.html（补抓会照常入池）；
+    preview 模式只生成 preview/preview.html（旧模式补抓照常入池）；
     send_test 模式真实发送但不记录去重、不清池、不写已发标记、不触发后置动作。
     """
-    intro, sections, tip, pool = curate_from_pool(cfg, use_llm=not no_llm)
+    shared = catalog_enabled(cfg)
+    formal = not (preview or send_test)
+    if shared and formal and state.sent_today():
+        log.info("今日简报已发送，共享候选模式跳过")
+        return
+    if shared:
+        intro, sections, tip, cutoff, seen = _curate_from_catalog(cfg, not (no_llm or preview))
+    else:
+        intro, sections, tip, pool = curate_from_pool(cfg, use_llm=not no_llm)
     total = sum(len(s["items"]) for s in sections)
     log.info("策展完成：%d 个版块 %d 条", len(sections), total)
 
@@ -149,11 +302,21 @@ def run_daily(cfg, send_test=False, no_llm=False, preview=False):
     subject = email_builder.build_subject(now)
     plain_text = email_builder.build_plain(intro, sections, opportunities=cached)
 
+    if shared and formal and state.sent_today():
+        log.info("今日简报已发送，共享候选模式跳过")
+        return
     send_email(cfg, subject, html_text, plain_text)
-    if not send_test:
-        _seen().mark_seen([it for sec in sections for it in sec["items"]])
-        pool.clear()
-        state.mark_sent()
+    if formal:
+        selected = [it for sec in sections for it in sec["items"]]
+        if shared:
+            # SMTP 返回成功后先记录日期和截点，避免存档或去重失败引起重发。
+            # SMTP 和本地落盘不在一个事务中，崩溃或 SMTP 回执丢失仍可能造成重复。
+            state.mark_sent(catalog_cutoff=cutoff, now=now)
+            seen.mark_seen(selected + [{**it, "id": _catalog_seen_id(it)} for it in selected])
+        else:
+            _seen().mark_seen(selected)
+            pool.clear()
+            state.mark_sent()
         archive.save_archive(now, sections, html_text)
         archive.write_feed(now, sections)
         push.push_digest(cfg, sections)  # 尽力而为，失败不影响邮件
@@ -211,15 +374,24 @@ def status(cfg):
     print("今日已发送:", "是" if state.sent_today() else "否")
     marker = state._read_marker("last_sent.json")
     print("上次发送  :", marker.get("at", "无记录"))
-    pool = _pool(cfg)
-    print(f"候选池    : {len(pool.entries)} 条（保留 {pool.retain_hours:.0f}h）")
-    seen = _seen()
+    shared = catalog_enabled(cfg)
+    if shared:
+        cutoff, coverage, items, _ = _catalog_snapshot(cfg)
+        print(f"共享候选  : {len(items)} 条（{coverage.isoformat()} ~ {cutoff.isoformat()}）")
+        previous = state.catalog_cutoff()
+        print("共享已发送截止:", previous.isoformat() if previous else "无记录")
+        seen = _CatalogSeenStore(Path(BASE_DIR) / "data" / "seen.json")
+    else:
+        pool = _pool(cfg)
+        print(f"候选池    : {len(pool.entries)} 条（保留 {pool.retain_hours:.0f}h）")
+        seen = _seen()
     print(f"去重库    : {len(seen.records)} 条 id / {len(seen.titles)} 个主题")
     adir = os.path.join(BASE_DIR, "data", "archive")
     days = [f for f in sorted(os.listdir(adir)) if f.endswith(".json")] if os.path.isdir(adir) else []
     print(f"存档      : {len(days)} 天" + (f"（{days[0][:10]} ~ {days[-1][:10]}）" if days else ""))
-    enabled = [s["name"] for s in cfg["sources"] if s.get("enabled", True)]
-    print(f"数据源    : {len(enabled)} 个启用 / {len(cfg['sources'])} 个配置")
+    if not shared:
+        enabled = [s["name"] for s in cfg["sources"] if s.get("enabled", True)]
+        print(f"数据源    : {len(enabled)} 个启用 / {len(cfg['sources'])} 个配置")
     print("LLM       :", llm_cfg.get("model"), "| 备用:", llm_cfg.get("fallback_models"))
     print("兴趣主题  :", cfg.get("interests") or "未配置")
     pch = (cfg.get("push") or {}).get("channels") or {}

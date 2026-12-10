@@ -131,8 +131,11 @@ def _fetch_trial_rss(source, cfg):
     feed = sources.feedparser.parse(content, response_headers={"content-location": base_url})
     if not feed.entries and (feed.bozo or not feed.version):
         raise RuntimeError("Invalid RSS/Atom feed")
+    # The old mail adapter parsed without a response base. Match its ID from
+    # the same bytes, while leaving the catalog's resolved URL and ID intact.
+    legacy = sources.feedparser.parse(content).entries if source.get("legacy_rss_id") else ()
     items = []
-    for entry in feed.entries:
+    for index, entry in enumerate(feed.entries):
         title = sources._clean(entry.get("title"), 160)
         if not title:
             continue
@@ -140,6 +143,11 @@ def _fetch_trial_rss(source, cfg):
         published, precision = _rss_date(entry, source.get("pubdate_format"))
         item = {"id": sources._item_id(url, title), "title": title, "url": url,
                 "summary": _excerpt(entry, title), "published": published}
+        if index < len(legacy):
+            old = legacy[index]
+            old_title = sources._clean(old.get("title"), 160)
+            if old_title == title:
+                item["legacy_id"] = sources._item_id(old.get("link", ""), old_title)
         if precision:
             item["published_precision"] = precision
         items.append(item)
@@ -369,6 +377,8 @@ def _normalize(raw, source, metadata, now, first_seen):
             "first_seen_at": seen.isoformat()}
     if published is not None and raw.get("published_precision") == "day":
         item["published_precision"] = "day"
+    if isinstance(raw.get("legacy_id"), str):
+        item["legacy_id"] = raw["legacy_id"]
     if isinstance(raw.get("case_number"), str):
         item["case_number"] = raw["case_number"]
     if raw.get("_tip"):

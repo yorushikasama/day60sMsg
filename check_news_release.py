@@ -30,7 +30,8 @@ LEGACY_SOURCE = "美国国际贸易管理局·联邦公报"
 EU_SOURCE = "欧盟委员会·贸易救济公报"
 DAY = "2024-10-30T00:00:00+08:00"
 CASE_NUMBER = "AS689"
-PRIVATE_PATHS = ("config.local.yaml", "data/news/catalog.sqlite3", "preview/snapshot.json", "logs/run.log")
+PRIVATE_PATHS = ("config.local.yaml", "data/news/catalog.sqlite3", "preview/snapshot.json", "logs/run.log",
+                 "candidates.json")
 ASSETS = ("styles.css", "app.js")
 NOTICES = {
     "Notice of initiation": "https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=OJ:C_202300160",
@@ -78,7 +79,7 @@ def seed_snapshot(directory):
     }), encoding="utf-8")
 
 
-def collect_fixture(app, db):
+def collect_fixture(app, db, digest):
     # Run the real collect entry point; only the upstream transport is stubbed.
     program = """
 import json
@@ -114,7 +115,8 @@ with patch.object(news, 'load_registry', registry), patch.object(news.trial_fetc
     news.main()
 """
     result = subprocess.run([sys.executable, "-E", "-s", "-B", "-X", "utf8", "-c", program,
-                             "--db", str(db), "collect", NOTICES["Final determination"]],
+                             "--db", str(db), "collect", "--export-digest", str(digest),
+                             NOTICES["Final determination"]],
                             cwd=app, capture_output=True, encoding="utf-8", errors="replace", timeout=20)
     require(result.returncode == 0, f"collect failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
@@ -396,10 +398,15 @@ def check_release(root, *, nginx=False):
         repeated = run_cli(app, db, "backfill", str(snapshots))
         require(repeated["new"] == 0 and repeated.get("events") == {"events": 0, "items": 0},
                 "Backfill was not idempotent")
-        collected = collect_fixture(app, db)
+        digest = work / "candidates.json"
+        collected = collect_fixture(app, db, digest)
         require(collected["new"] == 1 and collected["sources"]["partial"] == 1
                 and collected["events"] == {"events": 1, "items": 2},
                 "Partial collect did not add the final notice and rebuild the index")
+        exported = json.loads(digest.read_text(encoding="utf-8"))
+        require(exported["version"] == 1 and any(row["title"] == "Final determination"
+                and row["url"] == NOTICES["Final determination"] for row in exported["items"]),
+                "Partial collection did not publish the final notice to the mail handoff")
         require(run_cli(app, db, "reindex-events") == {"events": 1, "items": 2}, "Unexpected event index")
         with serve(app, db) as base:
             check_http(base)
@@ -414,6 +421,9 @@ def check_release(root, *, nginx=False):
         # A snapshot must be serviceable as it is, without the original write-ahead log.
         restored = work / "restored.sqlite3"
         shutil.copyfile(saved["backup"], restored)
+        recovered = work / "candidates-restored.json"
+        run_cli(app, restored, "export-digest", str(recovered))
+        require(recovered.read_bytes() == digest.read_bytes(), "Restored catalog produced a different mail handoff")
         with serve(app, restored) as base:
             check_http(base)
 
@@ -437,7 +447,7 @@ def main():
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"Website release check failed: {exc}", file=sys.stderr)
         return 1
-    scope = "markup, unit isolation, offline package, migration, backfill, event index, HTTP, backup restore"
+    scope = "markup, unit isolation, offline package, migration, backfill, event index, mail handoff, HTTP, backup restore"
     print(f"Website release check passed ({scope}{', TLS gateway' if args.nginx else ''}).")
     return 0
 

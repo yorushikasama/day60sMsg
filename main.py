@@ -1,7 +1,7 @@
 """day60sMsg 命令行入口：解析参数并调度 pipeline。
 
-  python main.py --crawl      # 只抓取并入候选池（分时段 cron 用）
-  python main.py --send       # 补抓 -> 策展 -> 等到 send_at(默认09:00)准点发送（cron 8:45 触发）
+  python main.py --crawl      # 只抓取并入候选池（仅旧模式）
+  python main.py --send       # 从共享快照或旧候选池策展，按 send_at 准点发送
   python main.py --send-if-needed  # 仅当今天尚未发送时执行 --send（补偿 cron 用）
   python main.py --preview    # 策展并生成 preview/preview.html（不发送、不记录去重）
   python main.py --preview-trial  # 独立扩源预览，不触碰正式池和发送状态
@@ -9,7 +9,8 @@
   python main.py --send-test  # 发送验证 SMTP，不记录去重、不清池、不触发后置动作
   python main.py --weekly     # 汇总近 7 天存档，生成一周综述邮件
   python main.py --status     # 查看运行状态（不抓取不发送）
-  python main.py --dry-run    # 只抓取并打印统计，不写任何状态
+  python main.py --check-catalog-sources REGISTRY  # 只读比较实际生效的邮件信源与共享清单
+  python main.py --dry-run    # 共享模式只检查快照；旧模式只抓取并打印统计
   python main.py --no-llm     # 本次跳过 AI，使用权重降级挑选
 """
 import argparse
@@ -18,6 +19,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import alerting
 import config
@@ -53,9 +55,9 @@ def setup_logging():
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="每日要闻速览：分时段抓取 + 定时策展发送")
+    parser = argparse.ArgumentParser(description="每日要闻速览：候选快照或分时段抓取，定时策展发送")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--crawl", action="store_true", help="只抓取入池（分时段 cron 用）")
+    group.add_argument("--crawl", action="store_true", help="只抓取入池（仅旧模式）")
     group.add_argument("--send", action="store_true", help="策展并准点发送（默认行为）")
     group.add_argument("--send-if-needed", action="store_true",
                        help="仅当今天尚未发送时执行发送（补偿 cron 用）")
@@ -63,13 +65,15 @@ def build_parser():
     group.add_argument("--trial-replay", metavar="SNAPSHOT", help="离线回放扩源试验快照")
     group.add_argument("--trial-history", action="store_true", help="只读汇总最近 7 天的扩源实抓记录")
     group.add_argument("--prepare-opportunities", action="store_true", help="从本地扩源快照生成机会缓存")
+    group.add_argument("--check-catalog-sources", type=Path, metavar="REGISTRY",
+                       help="只读核对实际启用的邮件信源，不输出私有配置")
     parser.add_argument("--opportunity-snapshot", type=Path, metavar="SNAPSHOT", help="指定本地扩源快照")
     parser.add_argument("--trial-with-llm", action="store_true", help="显式调用已配置的模型写试验深读")
     parser.add_argument("--preview", action="store_true", help="只生成预览 HTML，不发送或写机会缓存")
     parser.add_argument("--send-test", action="store_true", help="发送验证，不记录去重、不清池")
     parser.add_argument("--weekly", action="store_true", help="汇总近 7 天存档，生成一周综述邮件")
     parser.add_argument("--status", action="store_true", help="查看运行状态（不抓取不发送）")
-    parser.add_argument("--dry-run", action="store_true", help="只抓取并打印统计")
+    parser.add_argument("--dry-run", action="store_true", help="共享模式只检查快照；旧模式只抓取并打印统计")
     parser.add_argument("--no-llm", action="store_true", help="跳过 AI，使用权重降级挑选")
     return parser
 
@@ -97,6 +101,63 @@ def _prepare_opportunities(cfg, snapshot_path, preview):
         out.write_text(email_builder.build_html(datetime.now(CST), intro, [], opportunities=records),
                        encoding="utf-8")
         log.info("机会预览已生成：%s", out)
+
+
+def _diff_registry_sources(cfg, registry_path):
+    """比较邮件实际生效的信源与共享清单，只报名称与差异类别，不输出地址。
+
+    返回 (缺失的启用源, 禁用的邮件专属源, 差异行)。
+    差异行是 (源名, 类别)，类别取自：http（非 HTTPS 端点）、
+    私网（环回或内网地址）、类型、参数、版块、端点。
+    """
+    import news_feed
+
+    registry = news_feed.load_registry(registry_path)
+    missing, extra_disabled, diffs = [], [], []
+    for source in cfg.get("sources") or []:
+        name = source.get("name", "?")
+        if not source.get("enabled", True):
+            if name in registry:
+                extra_disabled.append(name)
+            continue
+        if name not in registry:
+            missing.append(name)
+            continue
+        shared = registry[name]
+        url = str(source.get("url") or "")
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme == "http":
+            diffs.append((name, "http"))
+        if host in ("127.0.0.1", "localhost") or host.endswith(".local") or (
+                host and host.split(".")[0].isdigit() and parts.scheme != "https"):
+            diffs.append((name, "私网"))
+        if source.get("type") != shared["type"]:
+            diffs.append((name, "类型"))
+        if source.get("query") != shared.get("query"):
+            diffs.append((name, "参数"))
+        if source.get("section") != shared["section"]:
+            diffs.append((name, "版块"))
+        if url != shared["url"] and "http" not in [kind for n, kind in diffs if n == name]:
+            diffs.append((name, "端点"))
+    return missing, extra_disabled, diffs
+
+
+def _run_check_catalog_sources(parser, args):
+    """只读核对实际启用的邮件信源，不获取锁、不联网、不读私密配置值。"""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    cfg = config.load_config()
+    missing, disabled, diffs = _diff_registry_sources(cfg, args.check_catalog_sources)
+    for name in missing:
+        print(f"[缺失] {name}")
+    for name in disabled:
+        print(f"[停用] {name}")
+    for name, kind in diffs:
+        print(f"[{kind}] {name}")
+    if missing or disabled or diffs:
+        return 1
+    log.info("邮件信源与共享清单一致")
+    return 0
 
 
 def main(argv=None):
@@ -134,9 +195,22 @@ def main(argv=None):
             return 1
     if args.trial_with_llm:
         parser.error("--trial-with-llm 需要 --preview-trial 或 --trial-replay")
+    if args.check_catalog_sources is not None:
+        if (args.send or args.send_if_needed or args.crawl or args.preview or args.send_test
+                or args.weekly or args.status or args.dry_run or args.no_llm
+                or args.preview_trial or args.trial_replay or args.trial_history
+                or args.prepare_opportunities or args.trial_with_llm
+                or args.opportunity_snapshot is not None):
+            parser.error("--check-catalog-sources 不能与其他模式组合")
+        try:
+            return _run_check_catalog_sources(parser, args)
+        except Exception:
+            log.exception("信源核对失败")
+            return 1
     setup_logging()
     # 只有正式发送路径的失败才值得告警
-    alertable = args.send or args.send_if_needed
+    alertable = ((args.send or args.send_if_needed)
+                 and not (args.preview or args.send_test or args.dry_run or args.status or args.weekly))
 
     if not state.acquire_lock():
         log.warning("已有实例在运行（30 分钟内），本次退出")

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from collections import deque
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
@@ -49,10 +50,11 @@ def curate(items, cfg, recent_titles=()):
     budget = cfg.get("budget") or {}
     llm_cfg = cfg.get("llm") or {}
     interests = cfg.get("interests") or ()
+    diverse = cfg.get("diverse_fallback", False)
     api_key = _api_key(llm_cfg)
     if not api_key:
         log.info("未配置有效的 LLM api_key，使用权重降级挑选")
-        return _heuristic(items, budget)
+        return _heuristic(items, budget, diverse=diverse)
     try:
         intro, sections = _llm_curate(
             items, {**llm_cfg, "api_key": api_key}, budget,
@@ -61,7 +63,7 @@ def curate(items, cfg, recent_titles=()):
         return intro, sections
     except Exception as exc:
         log.warning("AI 策展失败，降级为权重挑选: %s", exc)
-        return _heuristic(items, budget)
+        return _heuristic(items, budget, diverse=diverse)
 
 
 # ---------------------------------------------------------------- LLM
@@ -147,15 +149,20 @@ def _llm_curate(items, llm_cfg, budget, interests=(), recent_titles=()):
     ]
     # 请求与解析一并纳入重试：模型偶发的格式错误也值得重试
     data = _call_and_parse(llm_cfg, messages)
-    by_id = {it["id"]: it for it in items}
+    by_id = {it["id"]: it for it in kept}
     picked_titles = set()  # 跨版块防重：同一事件不重复出现
-    sections = []
+    by_section = {}
     for sec in data.get("sections", []):
         name = str(sec.get("name", "")).strip()
-        picked = []
+        limit = budget.get(name, 0)
+        if limit <= 0:
+            continue
+        picked = by_section.setdefault(name, [])
         for row in sec.get("items", []):
+            if len(picked) >= limit:
+                break
             it = by_id.get(str(row.get("id", "")))
-            if not it:
+            if not it or it["section"] != name:
                 continue
             key = _norm_title(it["title"])
             if key in picked_titles:
@@ -165,8 +172,7 @@ def _llm_curate(items, llm_cfg, budget, interests=(), recent_titles=()):
                            "orig_title": it["title"],  # 原始标题，供跨天主题去重
                            "title": str(row.get("title") or it["title"]).strip(),
                            "summary": str(row.get("summary") or it["summary"]).strip()})
-        if name and picked:
-            sections.append({"name": name, "items": picked})
+    sections = [{"name": name, "items": picked} for name, picked in by_section.items() if picked]
     if not sections:
         raise ValueError("LLM 未返回有效条目")
     return str(data.get("intro", "")).strip(), sections
@@ -316,14 +322,29 @@ def _extract_json(text):
 
 
 # ---------------------------------------------------------------- 降级
-def _heuristic(items, budget):
-    """无 AI 时：按来源权重排序选取，并做跨版块标题去重。"""
+def _by_source_rounds(ranked):
+    groups = {}
+    for item in ranked:
+        key = item.get("source_key") or item.get("source")
+        groups.setdefault(key, deque()).append(item)
+    queues = deque(groups.values())
+    while queues:
+        group = queues.popleft()
+        yield group.popleft()
+        if group:
+            queues.append(group)
+
+
+def _heuristic(items, budget, *, diverse=False):
+    """按来源权重挑选，可选来源轮选，并做跨版块标题去重。"""
     used_titles, sections = set(), []
     for name, limit in budget.items():
         pool = sorted(
             [i for i in items if i["section"] == name],
             key=lambda i: i["weight"], reverse=True,
         )
+        if diverse:
+            pool = _by_source_rounds(pool)
         picked = []
         for it in pool:
             if len(picked) >= limit:

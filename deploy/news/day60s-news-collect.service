@@ -8,9 +8,10 @@ Type=oneshot
 User=day60s-news
 Group=day60s-news
 WorkingDirectory=/opt/day60s-news/app
-ExecStart=/opt/day60s-news/venv/bin/python -B -u /opt/day60s-news/app/news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 collect
+# For an approved mail handoff; omit --export-digest for a website-only deployment.
+ExecStart=/opt/day60s-news/venv/bin/python -B -u /opt/day60s-news/app/news_feed.py --db /var/lib/day60s-news/catalog.sqlite3 collect --export-digest /var/lib/day60s-news-handoff/candidates.json
 TimeoutStartSec=240s
-StateDirectory=day60s-news
+StateDirectory=day60s-news day60s-news-handoff
 StateDirectoryMode=0750
 UMask=0027
 NoNewPrivileges=yes

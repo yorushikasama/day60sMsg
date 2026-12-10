@@ -1,8 +1,11 @@
 [Unit]
-Description=Refresh public news sources hourly
+Description=Refresh public news sources hourly and before the mail digest
 
 [Timer]
 OnCalendar=hourly
+# Omit this extra trigger for a website-only deployment.
+OnCalendar=*-*-* 08:35:00 Asia/Shanghai
+Unit=day60s-news-collect.service
 Persistent=true
 
 [Install]
