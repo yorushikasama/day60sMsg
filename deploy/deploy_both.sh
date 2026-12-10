@@ -56,8 +56,9 @@ $SSH "$SERVER" "set -e
     sleep 2
   done
   echo \"collector: \$s\"
-  # 邮件策展/发送进行中则中止部署（8:35-9:20 窗口外 cron 不会写状态）
-  if pgrep -f 'day60sMsg.*main.py --send' >/dev/null; then
+  # 邮件策展/发送进行中则中止部署（8:35-9:20 窗口外 cron 不会写状态）。
+  # [m] 字符类防止 pgrep -f 匹配到执行本脚本的远端 shell 自身。
+  if pgrep -f 'day60sMsg.*[m]ain.py --send' >/dev/null; then
     echo '!! 邮件发送进程仍在运行，中止部署'; exit 1
   fi
   echo 'mail idle'"
