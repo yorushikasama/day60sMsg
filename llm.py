@@ -4,7 +4,7 @@ import logging
 import re
 import time
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime
 from difflib import SequenceMatcher
 
 import requests

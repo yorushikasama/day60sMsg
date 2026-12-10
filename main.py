@@ -107,8 +107,8 @@ def _diff_registry_sources(cfg, registry_path):
     """比较邮件实际生效的信源与共享清单，只报名称与差异类别，不输出地址。
 
     返回 (缺失的启用源, 禁用的邮件专属源, 差异行)。
-    差异行是 (源名, 类别)，类别取自：http（非 HTTPS 端点）、
-    私网（环回或内网地址）、类型、参数、版块、端点。
+    差异行是 (源名, 类别)，类别取自：http（明文端点）、私网（环回或内网地址）、
+    类型、参数、版块、端点。
     """
     import news_feed
 
@@ -124,26 +124,29 @@ def _diff_registry_sources(cfg, registry_path):
             missing.append(name)
             continue
         shared = registry[name]
+        kinds = set()
         url = str(source.get("url") or "")
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
         if parts.scheme == "http":
-            diffs.append((name, "http"))
+            kinds.add("http")
+        # 环回、.local 或纯数字 IP 主机都视为私网（后者含 https 情形）。
         if host in ("127.0.0.1", "localhost") or host.endswith(".local") or (
-                host and host.split(".")[0].isdigit() and parts.scheme != "https"):
-            diffs.append((name, "私网"))
+                host and host.split(".")[0].isdigit()):
+            kinds.add("私网")
         if source.get("type") != shared["type"]:
-            diffs.append((name, "类型"))
+            kinds.add("类型")
         if source.get("query") != shared.get("query"):
-            diffs.append((name, "参数"))
+            kinds.add("参数")
         if source.get("section") != shared["section"]:
-            diffs.append((name, "版块"))
-        if url != shared["url"] and "http" not in [kind for n, kind in diffs if n == name]:
-            diffs.append((name, "端点"))
+            kinds.add("版块")
+        if url != shared["url"] and "http" not in kinds:
+            kinds.add("端点")  # 明文 http 已单独成类，不重复报端点差异
+        diffs.extend((name, kind) for kind in sorted(kinds))
     return missing, extra_disabled, diffs
 
 
-def _run_check_catalog_sources(parser, args):
+def _run_check_catalog_sources(args):
     """只读核对实际启用的邮件信源，不获取锁、不联网、不读私密配置值。"""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = config.load_config()
@@ -203,7 +206,7 @@ def main(argv=None):
                 or args.opportunity_snapshot is not None):
             parser.error("--check-catalog-sources 不能与其他模式组合")
         try:
-            return _run_check_catalog_sources(parser, args)
+            return _run_check_catalog_sources(args)
         except Exception:
             log.exception("信源核对失败")
             return 1

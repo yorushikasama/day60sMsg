@@ -366,7 +366,6 @@ class CheckCatalogSourcesTest(unittest.TestCase):
             ["端点不同源", "rss", "https://new.example.test/feed", "国内", "科技产业", ["new.example.test"]],
             ["仅清单源", "rss", "https://extra.example.test/feed", "国内", "财经", ["extra.example.test"]],
         ]}, allow_unicode=True), encoding="utf-8")
-        self.lock = self.root / "data" / "lock"
         self.mail_cfg = {"sources": [
             {"name": "BBC World", "type": "rss",
              "url": "http://feeds.bbci.co.uk/news/world/rss.xml", "section": "国际"},

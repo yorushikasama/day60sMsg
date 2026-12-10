@@ -585,19 +585,19 @@ def export_digest(db, registry, dest):
         raise ValueError("Digest destination must be a separate private file")
     with closing(reader(db)) as conn:
         conn.execute("BEGIN")
-        state = conn.execute("SELECT cutoff,tip,tip_at,tip_source FROM digest_state WHERE singleton=1").fetchone()
-        if state is None:
+        digest = conn.execute("SELECT cutoff,tip,tip_at,tip_source FROM digest_state WHERE singleton=1").fetchone()
+        if digest is None:
             raise ValueError("No successful live capture to export")
-        cutoff = datetime.fromisoformat(state["cutoff"])
+        cutoff = datetime.fromisoformat(digest["cutoff"])
         lower = timestamp((cutoff - DIGEST_COVERAGE).isoformat())
         tip = ""
-        if state["tip_source"] in registry and state["tip_at"]:
-            if timedelta(0) <= cutoff - datetime.fromisoformat(state["tip_at"]) < DIGEST_TIP_AGE:
-                tip = state["tip"]
+        if digest["tip_source"] in registry and digest["tip_at"]:
+            if timedelta(0) <= cutoff - datetime.fromisoformat(digest["tip_at"]) < DIGEST_TIP_AGE:
+                tip = digest["tip"]
         items = []
         rows = conn.execute("""SELECT id,legacy_id,source_key,source,title,digest_excerpt,url,published,first_seen
             FROM items WHERE first_seen > ? AND first_seen <= ? ORDER BY first_seen DESC, seq DESC""",
-                            (lower, state["cutoff"]))
+                            (lower, digest["cutoff"]))
         for row in rows:
             source = registry.get(row["source_key"])
             if source is None:
@@ -607,7 +607,7 @@ def export_digest(db, registry, dest):
                           "title": row["title"], "summary": row["digest_excerpt"] or "",
                           "url": public_link(row["url"], source) or "", "published": row["published"],
                           "first_seen": row["first_seen"]})
-        payload = {"version": 1, "cutoff": state["cutoff"], "coverage_start": lower, "items": items, "tip": tip}
+        payload = {"version": 1, "cutoff": digest["cutoff"], "coverage_start": lower, "items": items, "tip": tip}
 
     partial = None
     try:
