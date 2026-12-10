@@ -411,6 +411,17 @@ sudo -u "$mail_user" -- test ! -x /var/lib/day60s-news
 
 ## 更新已部署的实例
 
+同一台主机跑着网站（`/opt/day60s-news`）与邮件（`/opt/day60sMsg`）两个实例。提交推送后，在本机仓库根目录一条命令同时部署两侧：
+
+```bash
+./deploy/deploy_both.sh            # 部署当前 HEAD（须已推送）
+./deploy/deploy_both.sh <COMMIT>   # 部署指定提交
+```
+
+脚本会依次：本地验收（126 单测 + 发布检查）→ LF 打包上传 → 服务器暂存目录跑发布检查 → 停采集定时器并确认邮件发送进程空闲 → 两侧一致性备份（网站库快照与回滚点记在服务器 `~/.day60s-last-deploy-backup`、`~/.day60s-mail-prev-commit`）→ 切换两侧代码与 systemd 单元 → 公网接口与邮件侧测试验证 → 清理。任何一步失败即中止，已完成的备份可用于回滚（脚本末尾打印回滚命令）。密钥与 `config.local.yaml` 不参与复制。
+
+只更新邮件实例（如服务器上手动拉取）：
+
 ```bash
 cd /opt/day60sMsg && git pull && ./venv/bin/pip install -q -r requirements.txt
 ```
